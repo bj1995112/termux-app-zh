@@ -117,7 +117,6 @@ public class ModelConfigActivity extends AppCompatActivity {
     private LinearLayout mDistrosContainer;
     private TextView mNoDistrosView;
     private TextView mNoteKeyView;
-    private TextView mNoteYamlView;
     private TextView mNoteCodexView;
     private TextView mEditStatusView;
     private Button mTestButton;
@@ -466,7 +465,6 @@ public class ModelConfigActivity extends AppCompatActivity {
         mDistrosContainer = findViewById(R.id.modelconfig_edit_distros);
         mNoDistrosView = findViewById(R.id.modelconfig_edit_no_distros);
         mNoteKeyView = findViewById(R.id.modelconfig_edit_note_key);
-        mNoteYamlView = findViewById(R.id.modelconfig_edit_note_yaml);
         mNoteCodexView = findViewById(R.id.modelconfig_edit_note_codex);
         mEditStatusView = findViewById(R.id.modelconfig_edit_status);
         mTestButton = findViewById(R.id.modelconfig_edit_test);
@@ -740,13 +738,10 @@ public class ModelConfigActivity extends AppCompatActivity {
     }
 
     private void updateNotes() {
-        boolean yaml = false;
         boolean codex = false;
         for (String agentId : mSelectedAgents) {
-            if ("aider".equals(agentId)) yaml = true;
             if ("codex".equals(agentId)) codex = true;
         }
-        mNoteYamlView.setVisibility(yaml ? View.VISIBLE : View.GONE);
         mNoteCodexView.setVisibility(codex ? View.VISIBLE : View.GONE);
         // The web_search toggle only affects Codex: hide it (and its hint)
         // when Codex is not selected, so other agents never see it.

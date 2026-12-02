@@ -25,7 +25,7 @@ Termux v0.119.0-beta.3 的简体中文版，装完即用。
 
 - **界面**：完整简体中文；内置 Termux:Styling（114 套配色 + 8 款精选字体），长按会话 → 样式即可切换
 - **Linux 发行版**：抽屉 → Linux 发行版，一键安装 Ubuntu / Debian / Arch / Alpine / Fedora / openSUSE / Void；版本列表自动拉取最新版本号和更新日期，可自选版本；已安装的发行版显示在抽屉里，点一下直接进入
-- **AI 助手**：在发行版里选择性安装 Codex / Pi / Antigravity CLI / DeepSeek Harness / OpenCode / Aider / Claude Code，支持单独更新；抽屉里有 AI 助手快捷进入，终端里可用 `ai` 命令
+- **AI 助手**：在发行版里选择性安装 Codex / Pi / Antigravity CLI / DeepSeek Harness / OpenCode / Claude Code，支持单独更新；抽屉里有 AI 助手快捷进入，终端里可用 `ai` 命令
 - **网页版**：dsh / OpenCode / Pi 可在手机浏览器里打开使用；OpenCode 密码每个发行版固定不变，首次登录后保持登录
 - **命令行样式**：设置 → 命令行样式，24 套提示符主题 + 提示符颜色，换主题自动同步到已安装的发行版
 - **下载源**：设置 → 下载源，一键检测并推荐（实测每个源的速度）；预设：官方 / 清华 / 中科大 / 阿里 / 腾讯 / 华为 / 自定义；镜像仓库：DaoCloud / dockerproxy / 1ms.run / Docker Hub；测速文件自动删

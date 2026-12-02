@@ -2,7 +2,7 @@
 // (rootfs scan, no session), launching an installed agent in a new terminal
 // session, and the `ai` shell command.
 //
-// The 6-agent table and the detection / version-probing code used to live in
+// The 7-agent table and the detection / version-probing code used to live in
 // AiAgentsActivity; they moved here so the drawer "AI 助手" section, the
 // distro options dialog "快速启动" submenu and the installer list all share
 // one definition of what "installed" means. AiAgentsActivity now uses this
@@ -13,7 +13,7 @@
 // a command given after `--` through the container user's shell with `-c`
 // (login/__init__.py: `inner = [login_shell, "-c", shlex.join(login_cmd)]`),
 // which is NOT a login shell, so profile PATH additions such as
-// ~/.local/bin (where codex / agy / aider live) do not apply and the bare
+// ~/.local/bin (where codex / agy live) do not apply and the bare
 // name `codex` would not resolve. An absolute path works on every distro
 // regardless of PATH. The path used is the one detection actually found,
 // so npm agents resolve to /usr/bin or /usr/local/bin as installed.
@@ -173,8 +173,6 @@ public final class AiAgentUtils {
         NPM_PACKAGE_JSON,
         /** ~/.codex/packages/standalone/releases/<version>/ directory names. */
         CODEX_RELEASES,
-        /** uv tool metadata: ~/.local/share/uv/tools/aider-chat/.../aider_chat-*.dist-info/METADATA. */
-        AIDER_DIST_INFO,
         /** ~/.local/share/claude/versions/<version>/ directory names. */
         CLAUDE_VERSIONS,
         /** ~/.hermes/hermes-agent/install-stamp.json "displayVersion"
@@ -312,13 +310,6 @@ public final class AiAgentUtils {
             "npm install -g --allow-scripts=@opencode/cli @opencode/cli",
             "npm install -g --allow-scripts=@opencode/cli @opencode/cli",
             WebKind.OPENCODE, 0, true),  // no fixed port: pair prints its own link
-        new AgentDef("aider", "Aider", R.string.aiagents_desc_aider, false, "aider",
-            ".local/bin/aider",
-            new String[]{"root/.local/bin/aider"},
-            VersionKind.AIDER_DIST_INFO, null,
-            "curl -LsSf https://aider.chat/install.sh | sh",
-            "\"$HOME/.local/bin/aider\" --upgrade",
-            WebKind.NONE, 0, true),
         new AgentDef("claude", "Claude Code", R.string.aiagents_desc_claude, false, "claude",
             ".local/bin/claude",
             // npm installs (-g @anthropic-ai/claude-code[@<version>], the
@@ -535,8 +526,8 @@ public final class AiAgentUtils {
     /** Program paths (rootfs-relative) that an uninstall always deletes.
      * Every entry of def.binPaths is included, plus the program dirs
      * from the uninstall research (uninstall-research.md §1): npm
-     * packages in all four prefixes, Codex standalone dirs, the uv /
-     * pipx Aider dirs, the Claude versions dir, the Hermes checkout.
+     * packages in all four prefixes, Codex standalone dirs,
+     * the Claude versions dir, the Hermes checkout.
      * Entries may contain one "*" segment ("node-v*"): the Node-tarball
      * dirs only exist under their real versioned names, so uninstallAgent
      * expands them against the rootfs before deleting. Shared packages
@@ -561,11 +552,6 @@ public final class AiAgentUtils {
                 break;
             case "agy":
                 paths.addAll(Arrays.asList(def.binPaths));
-                break;
-            case "aider":
-                paths.addAll(Arrays.asList(def.binPaths));
-                paths.add("root/.local/share/uv/tools/aider-chat");
-                paths.add("root/.local/share/pipx/venvs/aider-chat");
                 break;
             case "claude":
                 paths.addAll(npmProgramPaths(def));
@@ -625,9 +611,6 @@ public final class AiAgentUtils {
                 break;
             case "agy":
                 paths.add("root/.gemini/antigravity-cli/settings.json");
-                break;
-            case "aider":
-                paths.add("root/.aider.conf.yml");
                 break;
             case "claude":
                 paths.add("root/.claude/settings.json");
@@ -849,8 +832,6 @@ public final class AiAgentUtils {
                         new File(rootfs, "root/.codex/packages/standalone/releases"));
                 case CLAUDE_VERSIONS:
                     return probeClaudeVersion(rootfs);
-                case AIDER_DIST_INFO:
-                    return probeAiderVersion(rootfs);
                 case HERMES_STAMP:
                     return probeHermesVersion(rootfs);
                 case AGY_RECORDED:
@@ -1021,45 +1002,6 @@ public final class AiAgentUtils {
         return probeNpmPackageJson(rootfs, "@anthropic-ai/claude-code");
     }
 
-    private static String probeAiderVersion(File rootfs) {
-        // uv tool install: ~/.local/share/uv/tools/aider-chat/lib/python3.*/site-packages/...
-        String version = readDistInfoVersion(
-            new File(rootfs, "root/.local/share/uv/tools/aider-chat/lib"));
-        if (!version.isEmpty()) return version;
-        // pipx install: ~/.local/share/pipx/venvs/aider-chat/lib/python3.*/site-packages/...
-        return readDistInfoVersion(
-            new File(rootfs, "root/.local/share/pipx/venvs/aider-chat/lib"));
-    }
-
-    private static String readDistInfoVersion(File libDir) {
-        if (libDir == null || !libDir.isDirectory()) return "";
-        File[] pythons = libDir.listFiles();
-        if (pythons == null) return "";
-        for (File python : pythons) {
-            File sitePackages = new File(python, "site-packages");
-            if (!sitePackages.isDirectory()) continue;
-            File[] children = sitePackages.listFiles();
-            if (children == null) continue;
-            for (File child : children) {
-                String name = child.getName();
-                if (child.isDirectory() && name.startsWith("aider_chat-")
-                    && name.endsWith(".dist-info")) {
-                    try {
-                        String metadata = DistroUtils.readFile(new File(child, "METADATA"));
-                        for (String line : metadata.split("\n")) {
-                            if (line.startsWith("Version: ")) {
-                                return line.substring("Version: ".length()).trim();
-                            }
-                        }
-                    } catch (Exception e) {
-                        Log.w(LOG_TAG, "Failed to read aider METADATA", e);
-                    }
-                }
-            }
-        }
-        return "";
-    }
-
     /** Newest version first. Mirrors DistroActivity.sortVersionStringsDescending. */
     private static int compareVersionsDescending(String a, String b) {
         String[] partsA = a.split("[.-]");
@@ -1201,7 +1143,6 @@ public final class AiAgentUtils {
      * - Pi / dsh / OpenCode: newest by publish time from the full npm
      *   metadata's "time" object (same fetch as the version history;
      *   OpenCode skips 0.0.0-dev-* builds).
-     * - Aider: PyPI JSON API, info.version.
      * - Codex: GitHub releases/latest, "name" (plain version); fallback
      *   strips the "rust-v" prefix from "tag_name".
      * - Claude Code: plain-text version at downloads.claude.ai.
@@ -1220,8 +1161,6 @@ public final class AiAgentUtils {
                 case "dsh":
                 case "opencode":
                     return fetchNpmLatest(def.npmPackage, "opencode".equals(def.id));
-                case "aider":
-                    return fetchPyPILatest();
                 case "codex":
                     return fetchCodexLatest();
                 case "claude":
@@ -1254,20 +1193,6 @@ public final class AiAgentUtils {
             return history.entries.get(0).version;
         } catch (Exception e) {
             Log.w(LOG_TAG, "Failed to fetch npm latest for " + npmPackage, e);
-            return "";
-        }
-    }
-
-    /** PyPI JSON API -> info.version (Aider). */
-    private static String fetchPyPILatest() {
-        try {
-            String body = fetchUrlText("https://pypi.org/pypi/aider-chat/json");
-            if (body == null) return "";
-            JSONObject info = new JSONObject(body).optJSONObject("info");
-            if (info == null) return "";
-            return validatedVersion(info.optString("version", "").trim());
-        } catch (Exception e) {
-            Log.w(LOG_TAG, "Failed to fetch PyPI latest for aider-chat", e);
             return "";
         }
     }
@@ -1433,11 +1358,6 @@ public final class AiAgentUtils {
      *   object, newest first; OpenCode skips 0.0.0-dev-* builds. Primary
      *   registry.npmjs.org, fallback registry.npmmirror.com (same JSON
      *   shape, verified: identical top 3 for all four packages).
-     * - Aider: PyPI "releases", each version's newest upload_time, newest
-     *   first — never sorted as strings. Primary pypi.org, fallback
-     *   mirrors.tuna.tsinghua.edu.cn/pypi (same JSON shape, verified).
-     *   npmmirror / USTC / Aliyun PyPI JSON endpoints all 404, so they
-     *   are NOT used.
      * - Codex / Hermes / agy: the GitHub releases list (?per_page=20),
      *   newest first; drafts and prereleases are skipped, and for Hermes
      *   any tag containing "canary" is skipped too. Fallback is the
@@ -1460,8 +1380,6 @@ public final class AiAgentUtils {
                         "opencode".equals(def.id));
                 case "claude":
                     return fetchNpmHistory(def.npmPackage, false);
-                case "aider":
-                    return fetchPyPIHistory();
                 case "codex":
                     return fetchGithubReleaseHistory(
                         "https://api.github.com/repos/openai/codex/releases?per_page=20",
@@ -1525,57 +1443,6 @@ public final class AiAgentUtils {
             return new HistoryResult(result, "");
         } catch (Exception e) {
             Log.w(LOG_TAG, "Failed to parse npm history from " + url, e);
-            return HistoryResult.failure("parse-error");
-        }
-    }
-
-    /** PyPI: "releases" maps version -> files; a version's date is its
-     * newest file's upload_time_iso_8601. Newest first, at most
-     * MAX_HISTORY_VERSIONS. Sorting by upload time (not by version
-     * string) is what keeps the 2023-era 0.9.0 out of the top 3.
-     * Primary pypi.org first, TUNA mirror once on failure (same shape). */
-    private static HistoryResult fetchPyPIHistory() {
-        HistoryResult primary = fetchPyPIHistoryFrom("https://pypi.org/pypi/aider-chat/json");
-        if (!primary.entries.isEmpty()) return primary;
-        HistoryResult mirror = fetchPyPIHistoryFrom(
-            "https://mirrors.tuna.tsinghua.edu.cn/pypi/aider-chat/json");
-        if (!mirror.entries.isEmpty()) return mirror;
-        return primary.error.isEmpty() ? mirror : primary;
-    }
-
-    private static HistoryResult fetchPyPIHistoryFrom(String url) {
-        FetchResult fetched = fetchUrlResult(url);
-        if (fetched.body == null) return HistoryResult.failure(fetched.error);
-        try {
-            JSONObject releases = new JSONObject(fetched.body).optJSONObject("releases");
-            if (releases == null) return HistoryResult.failure("parse-error");
-            List<String[]> dated = new ArrayList<>();
-            Iterator<String> versions = releases.keys();
-            while (versions.hasNext()) {
-                String version = versions.next();
-                if (validatedVersion(version).isEmpty()) continue;
-                JSONArray files = releases.optJSONArray(version);
-                String newest = "";
-                if (files != null) {
-                    for (int i = 0; i < files.length(); i++) {
-                        JSONObject file = files.optJSONObject(i);
-                        String when = file == null
-                            ? "" : file.optString("upload_time_iso_8601", "");
-                        if (when.compareTo(newest) > 0) newest = when;
-                    }
-                }
-                if (!newest.isEmpty()) dated.add(new String[]{version, newest});
-            }
-            Collections.sort(dated, (a, b) -> b[1].compareTo(a[1]));
-            List<VersionEntry> result = new ArrayList<>();
-            for (int i = 0; i < dated.size() && result.size() < MAX_HISTORY_VERSIONS; i++) {
-                result.add(new VersionEntry(validatedVersion(dated.get(i)[0]),
-                    dateFromIso(dated.get(i)[1])));
-            }
-            if (result.isEmpty()) return HistoryResult.failure("empty");
-            return new HistoryResult(result, "");
-        } catch (Exception e) {
-            Log.w(LOG_TAG, "Failed to parse PyPI history from " + url, e);
             return HistoryResult.failure("parse-error");
         }
     }
@@ -3290,7 +3157,6 @@ public final class AiAgentUtils {
         "dsh|DeepSeek Harness|usr/local/bin/dsh\n" +
         "opencode|OpenCode|usr/bin/opencode\n" +
         "opencode|OpenCode|usr/local/bin/opencode\n" +
-        "aider|Aider|root/.local/bin/aider\n" +
         "claude|Claude Code|root/.local/bin/claude\n" +
         "claude|Claude Code|usr/bin/claude\n" +
         "claude|Claude Code|usr/local/bin/claude\n" +
@@ -3307,7 +3173,7 @@ public final class AiAgentUtils {
         "    echo \"  ai hermes web  打开 Hermes 网页版（http://127.0.0.1:9119）\"\n" +
         "    echo \"  ai dsh      同上（dsh 没有终端入口，只提供网页版）\"\n" +
         "    echo \"  ai -h         显示帮助\"\n" +
-        "    echo \"助手：codex、pi、agy、dsh、opencode、aider、claude、hermes\"\n" +
+        "    echo \"助手：codex、pi、agy、dsh、opencode、claude、hermes\"\n" +
         "    echo \"网页版：dsh、opencode、pi、hermes（ai <助手名> web）\"\n" +
         "}\n" +
         "\n" +

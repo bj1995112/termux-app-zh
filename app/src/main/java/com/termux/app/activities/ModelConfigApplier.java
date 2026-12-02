@@ -5,14 +5,11 @@ import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-import org.yaml.snakeyaml.DumperOptions;
-import org.yaml.snakeyaml.Yaml;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -44,9 +41,6 @@ import java.util.Set;
  * strings are rejected by Pi's schema ("models.0: must be object") — +
  * settings.json defaultProvider / defaultModel = primary. Anthropic
  * baseUrl has no trailing /v1 (the SDK appends it).
- * <li>Aider: ~/.aider.conf.yml — model: openai/&lt;primary&gt; (or
- * gemini/&lt;primary&gt;); openai-api-base + openai-api-key for OpenAI
- * type; Gemini key via env only.
  * <li>Claude Code: ~/.claude/settings.json — env {ANTHROPIC_BASE_URL,
  * ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY} (both token names: Bearer
  * gateways read the former, x-api-key gateways the latter) + ANTHROPIC_MODEL
@@ -61,8 +55,7 @@ import java.util.Set;
  * overwritten); upsert only, never wipe a whole file; model-env.sh +
  * .bashrc marker so interactive sessions see the key; remove restores the
  * default-model value from .termux-bak when present, else deletes the
- * field. YAML files are re-read and re-dumped by SnakeYAML, so comments
- * are lost — the backup holds the original.
+ * field.
  *
  * <p>All methods that touch a rootfs must be called on a background thread.
  */
@@ -127,9 +120,8 @@ public final class ModelConfigApplier {
     // ------------------------------------------------------------------
 
     /** Whether the agent can take a provider of this type in v1. Slim scope:
-     * only Pi, Codex, Aider, Claude and agy are offered at all (dsh,
-     * OpenCode and Hermes are configured in their web UIs). Aider
-     * Anthropic is NOT in v1. */
+     * only Pi, Codex, Claude and agy are offered at all (dsh,
+     * OpenCode and Hermes are configured in their web UIs). */
     public static boolean supportsType(String agentId, int type) {
         if (agentId == null) return false;
         switch (agentId) {
@@ -139,8 +131,6 @@ public final class ModelConfigApplier {
                 return true;
             case "agy":
                 return type == ModelConfigStore.TYPE_GEMINI;
-            case "aider":
-                return type != ModelConfigStore.TYPE_ANTHROPIC;
             case "claude":
                 return type == ModelConfigStore.TYPE_ANTHROPIC;
             default:
@@ -233,9 +223,6 @@ public final class ModelConfigApplier {
             case "claude":
                 base = ModelConfigStore.effectiveBaseUrl(type, baseUrl, apiPath);
                 return base == null ? "" : base + "/v1/messages";
-            case "aider":
-                base = ModelConfigStore.effectiveBaseUrl(type, baseUrl, apiPath);
-                return base == null ? "" : base + "/chat/completions";
             default:
                 return "";
         }
@@ -267,28 +254,18 @@ public final class ModelConfigApplier {
         if ("agy".equals(agentId)) {
             return Collections.singletonList(ENV_GEMINI_KEY);
         }
-        if ("aider".equals(agentId) && type == ModelConfigStore.TYPE_GEMINI) {
-            return Collections.singletonList(ENV_GEMINI_KEY);
-        }
         return Collections.emptyList();
     }
 
     /** Env vars a quick terminal launch must prefix (design §4.2):
-     * Codex, agy and aider/Gemini. A quick launch is not a login shell,
+     * Codex and agy. A quick launch is not a login shell,
      * so .bashrc never runs; the other agents read their key from their
-     * own config file. Aider only needs the prefix for Gemini
-     * entries (GEMINI_API_KEY): an OpenAI aider entry carries its key in
-     * ~/.aider.conf.yml, and model-env.sh only holds GEMINI_API_KEY when
-     * a Gemini aider entry was applied, so envArgsForAgent adds no arg
-     * otherwise. */
+     * own config file. */
     private static List<String> launchEnvVarNamesForAgent(String agentId) {
         if ("codex".equals(agentId)) {
             return Collections.singletonList(ENV_OPENAI_KEY);
         }
         if ("agy".equals(agentId)) {
-            return Collections.singletonList(ENV_GEMINI_KEY);
-        }
-        if ("aider".equals(agentId)) {
             return Collections.singletonList(ENV_GEMINI_KEY);
         }
         return Collections.emptyList();
@@ -521,7 +498,6 @@ public final class ModelConfigApplier {
         switch (agentId) {
             case "codex": return applyCodex(rootfs, entry, apiKey);
             case "pi": return applyPi(rootfs, entry, apiKey);
-            case "aider": return applyAider(rootfs, entry, apiKey);
             case "claude": return applyClaude(rootfs, entry, apiKey);
             case "agy": return applyAgy(rootfs, entry, apiKey);
             default: return false;
@@ -533,7 +509,6 @@ public final class ModelConfigApplier {
         switch (agentId) {
             case "codex": removeCodex(rootfs, entry); break;
             case "pi": removePi(rootfs, entry); break;
-            case "aider": removeAider(rootfs, entry); break;
             case "claude": removeClaude(rootfs, entry); break;
             case "agy": removeAgy(rootfs, entry); break;
             default: break;
@@ -545,7 +520,6 @@ public final class ModelConfigApplier {
         switch (agentId) {
             case "codex": return isAppliedCodex(rootfs, entry);
             case "pi": return isAppliedPi(rootfs, entry);
-            case "aider": return isAppliedAider(rootfs, entry);
             case "claude": return isAppliedClaude(rootfs, entry);
             case "agy": return isAppliedAgy(rootfs, entry);
             default: return false;
@@ -813,68 +787,6 @@ public final class ModelConfigApplier {
             }
         }
         return child;
-    }
-
-    /** Parse a YAML mapping file; null when missing-unparseable or when the
-     * top level is not a mapping (the caller skips the write). An empty or
-     * absent file parses as an empty mapping. */
-    private static Map<String, Object> readYamlMap(File file) {
-        String text = PromptThemeSync.readFileOrEmpty(file);
-        if (text.isEmpty()) return new LinkedHashMap<>();
-        try {
-            Object loaded = new Yaml().load(text);
-            if (loaded == null) return new LinkedHashMap<>();
-            if (loaded instanceof Map) {
-                @SuppressWarnings("unchecked")
-                Map<String, Object> map = (Map<String, Object>) loaded;
-                return new LinkedHashMap<>(map);
-            }
-            Log.w(LOG_TAG, "YAML top level is not a mapping: " + file.getAbsolutePath());
-            return null;
-        } catch (Exception e) {
-            Log.w(LOG_TAG, "Unparseable YAML, refusing to overwrite: "
-                + file.getAbsolutePath(), e);
-            return null;
-        }
-    }
-
-    private static boolean writeYamlMap(File file, Map<String, Object> map) {
-        File parent = file.getParentFile();
-        if (parent != null && !(parent.isDirectory() || parent.mkdirs())) {
-            Log.w(LOG_TAG, "Cannot create " + parent.getAbsolutePath());
-            return false;
-        }
-        try {
-            return PromptThemeSync.writeFileAtomically(file, yamlDumpString(map));
-        } catch (Exception e) {
-            Log.w(LOG_TAG, "Failed to write " + file.getAbsolutePath(), e);
-            return false;
-        }
-    }
-
-    /** Dump any YAML value (map or list) with the shared dumper options. */
-    private static String yamlDumpString(Object data) {
-        DumperOptions options = new DumperOptions();
-        options.setDefaultFlowStyle(DumperOptions.FlowStyle.BLOCK);
-        options.setIndent(2);
-        // Indent list items under their key (not flush-left).
-        options.setIndentWithIndicator(true);
-        options.setSplitLines(false);
-        Yaml yaml = new Yaml(options);
-        StringWriter writer = new StringWriter();
-        yaml.dump(data, writer);
-        return writer.toString();
-    }
-
-    /** Get-or-create a nested YAML mapping (creates missing parents). */
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> getOrCreateYamlMap(Map<String, Object> parent,
-                                                           String key) {
-        Object child = parent.get(key);
-        if (child instanceof Map) return (Map<String, Object>) child;
-        Map<String, Object> created = new LinkedHashMap<>();
-        parent.put(key, created);
-        return created;
     }
 
     /** TOML basic-string escape (backslash + double quote). */
@@ -1243,69 +1155,6 @@ public final class ModelConfigApplier {
         if (models == null) return false;
         JSONObject providers = models.optJSONObject("providers");
         return providers != null && providers.has(entry.providerId);
-    }
-
-    // ------------------------------------------------------------------
-    // Aider — ~/.aider.conf.yml (SnakeYAML)
-    // ------------------------------------------------------------------
-
-    private static File aiderConfigFile(File rootfs) {
-        return new File(homeDir(rootfs), ".aider.conf.yml");
-    }
-
-    private static boolean applyAider(File rootfs, ModelConfigStore.Entry entry,
-                                      String apiKey) {
-        File file = aiderConfigFile(rootfs);
-        backupOnce(file);
-        Map<String, Object> root = readYamlMap(file);
-        if (root == null) return false;
-        String prefix = entry.type == ModelConfigStore.TYPE_GEMINI ? "gemini" : "openai";
-        if (entry.setDefault) {
-            root.put("model", prefix + "/" + entry.primaryModel);
-        }
-        if (entry.type == ModelConfigStore.TYPE_OPENAI) {
-            root.put("openai-api-base", ModelConfigStore.effectiveBaseUrl(entry));
-            root.put("openai-api-key", apiKey);
-        }
-        // Gemini: key only via env GEMINI_API_KEY (no YAML key for it);
-        // a custom Gemini base URL is not written (no standard key).
-        return writeYamlMap(file, root);
-    }
-
-    private static void removeAider(File rootfs, ModelConfigStore.Entry entry) {
-        File file = aiderConfigFile(rootfs);
-        if (!file.isFile()) return;
-        Map<String, Object> root = readYamlMap(file);
-        if (root == null) return;
-        String prefix = entry.type == ModelConfigStore.TYPE_GEMINI ? "gemini" : "openai";
-        Object currentModel = root.get("model");
-        if (currentModel instanceof String
-                && ((String) currentModel).startsWith(prefix + "/")
-                && entry.models.contains(
-                    ((String) currentModel).substring(prefix.length() + 1))) {
-            Map<String, Object> backup = readYamlMap(backupFileFor(file));
-            if (backup != null && backup.containsKey("model")) {
-                root.put("model", backup.get("model"));
-            } else {
-                root.remove("model");
-            }
-        }
-        if (entry.type == ModelConfigStore.TYPE_OPENAI) {
-            root.remove("openai-api-base");
-            root.remove("openai-api-key");
-        }
-        writeYamlMap(file, root);
-    }
-
-    private static boolean isAppliedAider(File rootfs, ModelConfigStore.Entry entry) {
-        Map<String, Object> root = readYamlMap(aiderConfigFile(rootfs));
-        if (root == null) return false;
-        if (entry.type == ModelConfigStore.TYPE_OPENAI) {
-            return root.containsKey("openai-api-key");
-        }
-        Object model = root.get("model");
-        return model instanceof String
-            && ("gemini/" + entry.primaryModel).equals(model);
     }
 
     // ------------------------------------------------------------------

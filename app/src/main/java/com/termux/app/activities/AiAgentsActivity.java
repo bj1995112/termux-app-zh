@@ -19,8 +19,9 @@
 // status.
 //
 // Install / update runs in a visible terminal session: the install script
-// is written into the container's /tmp and executed with
-// "proot-distro login <container> -- bash /tmp/termux-aiagents-<container>.sh",
+// is written into the container's /tmp under a per-session unique name
+// and executed with "proot-distro login <container> -- bash -c
+// 'bash -n /tmp/<script> && bash /tmp/<script>'" (syntax-checked first),
 // the same intent mechanism DistroActivity uses for tools install. Node 24
 // is installed first when a selected agent needs it (skipped when the
 // container already has Node >= 24.9.0); each agent's commands are
@@ -1059,6 +1060,18 @@ public class AiAgentsActivity extends AppCompatActivity {
         return;
     }
 
+    /** Script file name for one install/update session. Unique per
+     * session (millis timestamp): sessions used to share one fixed
+     * per-container name, so a later session's write tore the earlier
+     * running script (OpenCode update, 2026-12-02: tail "o: command
+     * not found" + syntax error near `else`, exit 2, while OpenCode
+     * itself had upgraded fine). Nothing else looks this file up by
+     * name — the session command below is its only reader. */
+    static String agentScriptFileName(String container, boolean update) {
+        return "termux-aiagents-" + container + (update ? "-update" : "")
+            + "-" + System.currentTimeMillis() + ".sh";
+    }
+
     /** Write the install/update script into the container's /tmp and run it
      *  in a new visible terminal session. Split out of
      *  startAgentSession so the certificate-package bootstrap can run
@@ -1069,7 +1082,7 @@ public class AiAgentsActivity extends AppCompatActivity {
      *  session returns here and onResume re-detects. */
     private void launchAgentSession(List<AiAgentUtils.AgentDef> agents, boolean update,
             Map<String, String> pinnedVersions, File rootfs, List<String> certPkgs) {
-        String scriptName = "termux-aiagents-" + mContainer + (update ? "-update" : "") + ".sh";
+        String scriptName = agentScriptFileName(mContainer, update);
         File scriptFile = new File(rootfs, "tmp/" + scriptName);
         try {
             File parent = scriptFile.getParentFile();
@@ -1094,8 +1107,13 @@ public class AiAgentsActivity extends AppCompatActivity {
             return;
         }
         String sessionName = getString(R.string.aiagents_session, mDisplay);
+        // Syntax-check the script before running it: a torn or bad
+        // generated script must fail here, not halfway through an
+        // install. The unique name above means no other session can
+        // rewrite this file between the check and the run.
         DistroUtils.startSessionWithExecutable(this, prootDistro,
-            new String[]{"login", mContainer, "--", "bash", "/tmp/" + scriptName},
+            new String[]{"login", mContainer, "--", "bash", "-c",
+                "bash -n \"/tmp/" + scriptName + "\" && bash \"/tmp/" + scriptName + "\""},
             sessionName, sessionName);
         Toast.makeText(this, R.string.aiagents_install_started, Toast.LENGTH_LONG).show();
     }
@@ -1278,10 +1296,6 @@ public class AiAgentsActivity extends AppCompatActivity {
      *   Claude both pass --allow-scripts=&lt;pkg&gt; because npm 11
      *   skips postinstall scripts that are not explicitly allowed;
      *   dsh has no postinstall and stays unchanged.)
-     * - Aider: uv tool install --force replaces the installed version
-     *   in place (no separate uninstall step). --upgrade only goes to
-     *   latest, so a pinned install must go through uv directly; uv
-     *   itself is installed first when missing.
      * - agy: the official installer only installs latest, so a pinned
      *   version downloads the release tarball for that tag instead —
      *   same layout the installer produces (single `antigravity`
@@ -1307,9 +1321,6 @@ public class AiAgentsActivity extends AppCompatActivity {
                 return "npm install -g --allow-scripts=@opencode/cli @opencode/cli@" + version;
             case "claude":
                 return "npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@" + version;
-            case "aider":
-                return "command -v uv >/dev/null 2>&1 || { curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH=\"$HOME/.local/bin:$PATH\"; }\n"
-                    + "  uv tool install --force aider-chat@" + version;
             case "agy": {
                 String file = "alpine".equals(mDistroId)
                     ? "agy_cli_linux_arm64_musl.tar.gz" : "agy_cli_linux_arm64.tar.gz";

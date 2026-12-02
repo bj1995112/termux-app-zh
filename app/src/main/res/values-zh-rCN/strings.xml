@@ -279,7 +279,6 @@
     <string name="aiagents_desc_agy">Antigravity CLI，谷歌终端编程助手（安装器，无需 Node）</string>
     <string name="aiagents_desc_dsh">DeepSeek Harness，DeepSeek 编程助手，预览版（npm，需要 Node 24）</string>
     <string name="aiagents_desc_opencode">OpenCode，开源 AI 编程助手（npm，需要 Node 24）</string>
-    <string name="aiagents_desc_aider">Aider，终端 AI 结对编程（uv 安装器，无需 Node）</string>
     <string name="aiagents_desc_claude">Claude Code，Anthropic 编程助手（安装器，无需 Node；对话需要 Claude 套餐）</string>
     <string name="aiagents_desc_hermes">Hermes Agent，Nous Research 自我进化 AI 助手（安装器，无需 Node；对话需要模型 key 或 Nous Portal 账号）</string>
     <string name="aiagents_not_installed">未安装</string>
@@ -513,7 +512,6 @@
     <string name="modelconfig_apply_to_agents">应用到助手</string>
     <string name="modelconfig_no_agents_for_type">这个类型没有可用的助手</string>
     <string name="modelconfig_not_installed">未安装</string>
-    <string name="modelconfig_yaml_note">应用后该文件会被重排，注释会丢失；原文件已备份为 .termux-bak</string>
     <string name="modelconfig_codex_note">Codex 只认 Responses API，纯 Chat Completions 端点接不上</string>
     <string name="modelconfig_apply_to_distros">应用到发行版</string>
     <string name="modelconfig_all_distros">全部已安装的发行版</string>

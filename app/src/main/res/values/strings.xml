@@ -283,7 +283,6 @@
     <string name="aiagents_desc_agy">Antigravity CLI, Google coding agent for the terminal (installer, no Node needed)</string>
     <string name="aiagents_desc_dsh">DeepSeek Harness, DeepSeek coding agent, preview (npm, needs Node 24)</string>
     <string name="aiagents_desc_opencode">OpenCode, open-source AI coding agent (npm, needs Node 24)</string>
-    <string name="aiagents_desc_aider">Aider, AI pair-programming in the terminal (uv installer, no Node needed)</string>
     <string name="aiagents_desc_claude">Claude Code, Anthropic coding agent (installer, no Node needed; chatting needs a Claude plan)</string>
     <string name="aiagents_desc_hermes">Hermes Agent, Nous Research self-improving AI agent (installer, no Node needed; chatting needs a model key or Nous Portal)</string>
     <string name="aiagents_not_installed">Not installed</string>
@@ -517,7 +516,6 @@
     <string name="modelconfig_apply_to_agents">Apply to assistants</string>
     <string name="modelconfig_no_agents_for_type">No assistants support this type</string>
     <string name="modelconfig_not_installed">Not installed</string>
-    <string name="modelconfig_yaml_note">Applying reformats this file and drops comments; the original is backed up as .termux-bak</string>
     <string name="modelconfig_codex_note">Codex only accepts the Responses API</string>
     <string name="modelconfig_apply_to_distros">Apply to distros</string>
     <string name="modelconfig_all_distros">All installed distros</string>
