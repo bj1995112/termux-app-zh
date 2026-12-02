@@ -457,10 +457,25 @@ public class AiAgentsActivity extends AppCompatActivity {
 
     /** Copy the known latest versions (cache + last check) into the
      * current rows, matched by agent id. Runs on the UI thread; called
-     * after detection replaces mRows and after a check finishes. */
+     * after detection replaces mRows and after a check finishes.
+     * When a history is known for an agent, its first entry is the
+     * newest version by publish time — the same value the expanded
+     * history list labels "最新". The header takes the newer of that
+     * and the cached latest, so the two can never disagree: a cached
+     * value written by the old npm-latest-tag logic (e.g. dsh
+     * 0.2.2-rc.5) loses to the history's 0.2.3-alpha.3, while a fresh
+     * cached value still wins over a 24h-old history. */
     private void applyLatestVersionsToRows() {
         for (AgentRow row : mRows) {
             String latest = mLatestVersions.get(row.def.id);
+            List<AiAgentUtils.VersionEntry> history = mVersionHistories.get(row.def.id);
+            if (history != null && !history.isEmpty()) {
+                String historyTop = history.get(0).version;
+                if (latest == null || latest.isEmpty()
+                        || AiAgentUtils.compareVersions(historyTop, latest) > 0) {
+                    latest = historyTop;
+                }
+            }
             row.latestVersion = latest == null ? "" : latest;
         }
     }
@@ -780,6 +795,7 @@ public class AiAgentsActivity extends AppCompatActivity {
                         Log.w(LOG_TAG, "History fetch failed for " + row.def.id
                             + ": " + finalError);
                     }
+                    applyLatestVersionsToRows();
                     mAdapter.notifyDataSetChanged();
                 });
             }
