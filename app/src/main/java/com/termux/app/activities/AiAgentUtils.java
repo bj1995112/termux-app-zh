@@ -1198,7 +1198,9 @@ public final class AiAgentUtils {
      *
      * Sources, all verified live on 2026-11-21 (see update-check
      * design.md §1):
-     * - Pi / dsh / OpenCode: npm registry .../latest, JSON "version".
+     * - Pi / dsh / OpenCode: newest by publish time from the full npm
+     *   metadata's "time" object (same fetch as the version history;
+     *   OpenCode skips 0.0.0-dev-* builds).
      * - Aider: PyPI JSON API, info.version.
      * - Codex: GitHub releases/latest, "name" (plain version); fallback
      *   strips the "rust-v" prefix from "tag_name".
@@ -1217,7 +1219,7 @@ public final class AiAgentUtils {
                 case "pi":
                 case "dsh":
                 case "opencode":
-                    return fetchNpmLatest(def.npmPackage);
+                    return fetchNpmLatest(def.npmPackage, "opencode".equals(def.id));
                 case "aider":
                     return fetchPyPILatest();
                 case "codex":
@@ -1238,14 +1240,18 @@ public final class AiAgentUtils {
         }
     }
 
-    /** npm registry .../latest -> JSON "version" (Pi, dsh, OpenCode). */
-    private static String fetchNpmLatest(String npmPackage) {
+    /** Newest npm version by publish time (Pi, dsh, OpenCode): the first
+     * entry of the same history fetchNpmHistory returns, so "latest"
+     * here and the version-history list can never disagree. The npm
+     * "latest" dist-tag is NOT used: for dsh it still points at
+     * 0.2.2-rc.5 while 0.2.3-alpha.3 is newer by time. OpenCode skips
+     * 0.0.0-dev-* builds, as the history does. */
+    private static String fetchNpmLatest(String npmPackage, boolean skipDevVersions) {
         if (npmPackage == null || npmPackage.isEmpty()) return "";
         try {
-            String body = fetchUrlText("https://registry.npmjs.org/" + npmPackage + "/latest");
-            if (body == null) return "";
-            String version = new JSONObject(body).optString("version", "").trim();
-            return validatedVersion(version);
+            HistoryResult history = fetchNpmHistory(npmPackage, skipDevVersions);
+            if (history.entries.isEmpty()) return "";
+            return history.entries.get(0).version;
         } catch (Exception e) {
             Log.w(LOG_TAG, "Failed to fetch npm latest for " + npmPackage, e);
             return "";
