@@ -1252,6 +1252,17 @@ public class AiAgentsActivity extends AppCompatActivity {
                 }
                 s.append("  export PATH=\"$HOME/.local/bin:$PATH\"\n");
             }
+            if ("dsh".equals(def.id)) {
+                // koffi（dsh 的原生 FFI 模块）在 Alpine arm64/musl 上没有预编译包，
+                // npm 会从源码编译，需要 CMake 和 C++ 工具链；没装时报错
+                // "CMake does not seem to be available"。glibc 发行版有预编译包，
+                // 只有 Alpine 需要先装依赖。
+                String dshBuildDeps = dshBuildDepsCommand(mDistroId);
+                if (!dshBuildDeps.isEmpty()) {
+                    s.append("  ").append(dshBuildDeps)
+                        .append(" || { echo \"dsh 编译依赖安装失败（cmake 等），请检查上面的报错\"; }\n");
+                }
+            }
             if (def.needsNode) s.append("if node_ok; then\n");
             String pinned = pinnedVersions == null ? null : pinnedVersions.get(def.id);
             if (pinned != null && !pinned.isEmpty()) {
@@ -1451,6 +1462,18 @@ public class AiAgentsActivity extends AppCompatActivity {
             default:
                 return "";
         }
+    }
+
+    /** Build dependencies for the dsh install on Alpine (musl): dsh depends
+     * on koffi, a native FFI module with no prebuilt binary for Alpine
+     * arm64/musl, so npm builds it from source and needs CMake plus a C++
+     * toolchain ("CMake does not seem to be available" without them).
+     * glibc distros have a koffi prebuilt, so they need nothing here. */
+    private static String dshBuildDepsCommand(String distroId) {
+        if ("alpine".equals(distroId)) {
+            return "apk add cmake build-base";
+        }
+        return "";
     }
 
     /** One package via the distro's package manager. */
