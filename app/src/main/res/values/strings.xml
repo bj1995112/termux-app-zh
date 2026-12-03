@@ -331,6 +331,7 @@
     <string name="aiagents_web_quick_item">Open %1$s in browser</string>
     <string name="aiagents_check_updates">Check for updates</string>
     <string name="aiagents_checking_updates">Checking for updates…</string>
+    <string name="aiagents_no_latest_version">The latest version is not known yet, so nothing was installed. Check for updates and try again.</string>
     <string name="aiagents_no_updates">All installed assistants are up to date</string>
     <string name="aiagents_installed_with_update">Installed %1$s · Update available: %2$s</string>
     <string name="aiagents_update_new_version">New version available: %1$s (installed: %2$s).</string>

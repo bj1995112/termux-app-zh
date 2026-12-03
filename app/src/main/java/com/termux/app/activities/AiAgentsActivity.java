@@ -1046,14 +1046,58 @@ public class AiAgentsActivity extends AppCompatActivity {
         startAgentSession(agents, update, null);
     }
 
+    /** Resolve the pinned versions for one install/update session.
+     * Pure decision logic (no Android calls) so it can be unit-tested:
+     * a version the user picked in the expanded row wins; otherwise an
+     * npm-installed agent (VersionKind.NPM_PACKAGE_JSON: Pi, dsh,
+     * OpenCode) is pinned to the latest version the list already knows
+     * (latestById maps agent id -> latest, "" when unknown). The pinned
+     * command is the same npm install with a version appended, so npm
+     * cannot fall back to its `latest` dist-tag — that tag is stale for
+     * dsh (0.2.2-rc.5 while the list advertises 0.2.3-alpha.3), which
+     * is why both first install and update kept installing the old
+     * version. Installer/tarball agents (Claude, Codex, agy, Hermes)
+     * are never auto-pinned: their pinned command is a different
+     * mechanism than their default installer. Returns null when an npm
+     * agent has neither a picked version nor a known latest — the
+     * caller must abort the session instead of running the bare
+     * install, which would silently install the wrong version. */
+    static Map<String, String> resolveEffectivePins(List<AiAgentUtils.AgentDef> agents,
+            Map<String, String> pinnedVersions, Map<String, String> latestById) {
+        Map<String, String> effective = pinnedVersions == null
+                ? new HashMap<>() : new HashMap<>(pinnedVersions);
+        for (AiAgentUtils.AgentDef def : agents) {
+            if (effective.containsKey(def.id)) continue;
+            if (def.versionKind != AiAgentUtils.VersionKind.NPM_PACKAGE_JSON) continue;
+            String latest = latestById == null ? null : latestById.get(def.id);
+            if (latest == null || latest.isEmpty()) return null;
+            effective.put(def.id, latest);
+        }
+        return effective;
+    }
+
     /** As above, with pinnedVersions mapping agent id -> version to install
-     * (from the expanded row); null/empty means "latest", the old
-     * behaviour. A pinned map always holds a single agent. */
+     * (from the expanded row). An agent missing from the map is pinned
+     * to the latest version the list knows (see resolveEffectivePins);
+     * when that version is unknown the session does not start at all —
+     * installing without it would silently install npm's stale `latest`
+     * tag instead of the advertised version. */
     private void startAgentSession(List<AiAgentUtils.AgentDef> agents, boolean update,
             Map<String, String> pinnedVersions) {
         File rootfs = DistroUtils.containerRootfs(mContainer);
         if (rootfs == null) {
             Toast.makeText(this, R.string.aiagents_no_rootfs, Toast.LENGTH_LONG).show();
+            return;
+        }
+        // Resolve the effective pins up front, on the UI thread, so the
+        // values are the ones the user saw in the list.
+        Map<String, String> latestById = new HashMap<>();
+        for (AgentRow row : mRows) latestById.put(row.def.id, row.latestVersion);
+        final Map<String, String> pinned =
+                resolveEffectivePins(agents, pinnedVersions, latestById);
+        if (pinned == null) {
+            Toast.makeText(this, R.string.aiagents_no_latest_version,
+                    Toast.LENGTH_LONG).show();
             return;
         }
         // Step 0 (certificate package): if the container has no CA bundle,
@@ -1069,7 +1113,7 @@ public class AiAgentsActivity extends AppCompatActivity {
             public void run() {
                 List<String> certPkgs = CertPackageBootstrap.ensureCertPackages(
                         rootfs, mDistroId, mirrorHosts);
-                runOnUiThread(() -> launchAgentSession(agents, update, pinnedVersions,
+                runOnUiThread(() -> launchAgentSession(agents, update, pinned,
                         rootfs, certPkgs));
             }
         }.start();
