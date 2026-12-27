@@ -349,7 +349,11 @@
     <string name="aiagents_downgrade_agy_note">Note: agy updates itself in the background, so an older version may update itself back to the latest version.</string>
     <string name="aiagents_version_not_supported">Installing an older version is not supported for %1$s yet</string>
     <string name="aiagents_retry">Retry</string>
+    <string name="aiagents_refresh">Refresh</string>
     <string name="aiagents_offline_data">Offline data</string>
+    <string name="aiagents_offline_data_with_date">Offline data (generated %1$s)</string>
+    <string name="aiagents_update_check_failed">Update check failed: %1$s</string>
+    <string name="aiagents_update_check_partial_failed">Some assistants could not be checked: %1$s</string>
     <string name="aiagents_history_error_timeout">Connection timed out</string>
     <string name="aiagents_history_error_http_403">GitHub returned 403 (rate limited)</string>
     <string name="aiagents_history_error_no_network">No network connection</string>
@@ -463,6 +467,10 @@
     <string name="storage_preference_title">External storage</string>
     <string name="storage_preference_summary_granted">Storage access granted — phone files are in ~/storage</string>
     <string name="storage_preference_summary_not_granted">Not set up — tap to allow access to phone files</string>
+    <string name="storage_preference_already_granted">Storage access is already granted — phone files are in ~/storage</string>
+    <string name="storage_preference_granted">Storage access granted — phone files are in ~/storage</string>
+    <string name="storage_preference_not_granted">Storage access was not granted</string>
+    <string name="storage_preference_request_failed">Could not open the system storage permission screen</string>
     <string name="model_config_title">Model Config</string>
     <string name="modelconfig_settings_summary">Configure once, apply to many assistants</string>
     <string name="aiagent_settings_title">AI Assistant</string>

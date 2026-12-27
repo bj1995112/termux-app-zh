@@ -1,22 +1,32 @@
 package com.termux.app.activities;
 
+import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
+import android.widget.Toast;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
 
 import com.termux.R;
-import com.termux.app.TermuxActivity;
+import com.termux.app.TermuxInstaller;
 import com.termux.shared.termux.settings.preferences.TermuxAPIAppSharedPreferences;
 import com.termux.shared.termux.settings.preferences.TermuxFloatAppSharedPreferences;
 import com.termux.shared.termux.settings.preferences.TermuxTaskerAppSharedPreferences;
 import com.termux.shared.termux.settings.preferences.TermuxWidgetAppSharedPreferences;
 import com.termux.shared.activity.media.AppCompatActivityUtils;
-import com.termux.shared.termux.TermuxConstants;
 import com.termux.shared.theme.NightMode;
 
 public class SettingsActivity extends AppCompatActivity {
@@ -45,7 +55,58 @@ public class SettingsActivity extends AppCompatActivity {
         return true;
     }
 
+    /** Android 11+ gates broad phone-file access behind the "all files
+     *  access" system screen; below that the legacy runtime permission
+     *  is what grants it. Pure decision, unit-tested. */
+    static boolean usesManageAllFilesAccess(int sdkInt) {
+        return sdkInt >= Build.VERSION_CODES.R;
+    }
+
+    /** Whether phone-file access is currently granted, from the two
+     *  platform signals: Environment.isExternalStorageManager() on
+     *  Android 11+, the legacy WRITE_EXTERNAL_STORAGE grant below.
+     *  Pure decision, unit-tested. */
+    static boolean isStorageAccessGranted(int sdkInt, boolean externalStorageManager,
+                                          boolean legacyWriteGranted) {
+        return usesManageAllFilesAccess(sdkInt)
+            ? externalStorageManager : legacyWriteGranted;
+    }
+
     public static class RootPreferencesFragment extends PreferenceFragmentCompat {
+
+        /** "All files access" system screen (Android 11+). Registered in
+         *  onCreate, before the fragment is STARTED, as required. */
+        private ActivityResultLauncher<Intent> mManageStorageLauncher;
+        /** Legacy WRITE_EXTERNAL_STORAGE runtime request (Android < 11). */
+        private ActivityResultLauncher<String> mLegacyStorageLauncher;
+        /** True while a storage request launched from this screen is
+         *  outstanding, so onResume knows to report the outcome. The
+         *  system screen does not reliably report grant/deny through
+         *  the result code, so the outcome is read from the actual
+         *  permission state when the user comes back. */
+        private boolean mStorageRequestPending;
+
+        @Override
+        public void onSaveInstanceState(@NonNull Bundle outState) {
+            super.onSaveInstanceState(outState);
+            outState.putBoolean("storage_request_pending", mStorageRequestPending);
+        }
+
+        @Override
+        public void onCreate(Bundle savedInstanceState) {
+            super.onCreate(savedInstanceState);
+            if (savedInstanceState != null) {
+                mStorageRequestPending =
+                    savedInstanceState.getBoolean("storage_request_pending", false);
+            }
+            mManageStorageLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(),
+                result -> onStorageRequestReturned());
+            mLegacyStorageLauncher = registerForActivityResult(
+                new ActivityResultContracts.RequestPermission(),
+                granted -> onStorageRequestReturned());
+        }
+
         @Override
         public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
             Context context = getContext();
@@ -53,26 +114,56 @@ public class SettingsActivity extends AppCompatActivity {
 
             setPreferencesFromResource(R.xml.root_preferences, rootKey);
 
-            new Thread() {
-                @Override
-                public void run() {
-                    configureTermuxAPIPreference(context);
-                    configureTermuxFloatPreference(context);
-                    configureTermuxTaskerPreference(context);
-                    configureTermuxWidgetPreference(context);
-                    configurePromptStylePreference(context);
-                    configureDownloadMirrorPreference(context);
-                    configureStoragePreference(context);
-                    configureModelConfigPreference(context);
-                    configureAiAgentSettingsPreference(context);
-                }
-            }.start();
+            // Click listeners are registered synchronously on the main
+            // thread: the screen is tappable as soon as it is drawn, so
+            // a listener attached later (the old code registered them
+            // sequentially on a background thread, external storage
+            // seventh) makes the first tap a silent no-op.
+            configurePromptStylePreference(context);
+            configureDownloadMirrorPreference(context);
+            configureStoragePreference();
+            configureModelConfigPreference(context);
+            configureAiAgentSettingsPreference(context);
+
+            // Only the plugin-existence checks are slow (they read other
+            // apps' preferences); they run in the background and post
+            // their visibility updates back to the main thread.
+            new Thread(() -> {
+                boolean apiInstalled =
+                    TermuxAPIAppSharedPreferences.build(context, false) != null;
+                boolean floatInstalled =
+                    TermuxFloatAppSharedPreferences.build(context, false) != null;
+                boolean taskerInstalled =
+                    TermuxTaskerAppSharedPreferences.build(context, false) != null;
+                boolean widgetInstalled =
+                    TermuxWidgetAppSharedPreferences.build(context, false) != null;
+                if (!isAdded()) return;
+                requireActivity().runOnUiThread(() -> {
+                    if (!isAdded()) return;
+                    setPreferenceVisible("termux_api", apiInstalled);
+                    setPreferenceVisible("termux_float", floatInstalled);
+                    setPreferenceVisible("termux_tasker", taskerInstalled);
+                    setPreferenceVisible("termux_widget", widgetInstalled);
+                });
+            }).start();
         }
 
         @Override
         public void onResume() {
             super.onResume();
             refreshDownloadMirrorSummary();
+            refreshStorageSummary();
+            // Coming back from the system permission screen: report the
+            // outcome from the real permission state (see
+            // mStorageRequestPending). The ActivityResult callback
+            // usually fires first and clears the flag; this covers the
+            // cases where it does not.
+            if (mStorageRequestPending) onStorageRequestReturned();
+        }
+
+        private void setPreferenceVisible(String key, boolean visible) {
+            Preference preference = findPreference(key);
+            if (preference != null) preference.setVisible(visible);
         }
 
         /** The download-source summary shows the current preset name, not
@@ -86,42 +177,6 @@ public class SettingsActivity extends AppCompatActivity {
             if (downloadMirrorPreference != null) {
                 MirrorSettings.MirrorPreset preset = MirrorSettings.loadPreset(context);
                 downloadMirrorPreference.setSummary(MirrorSettings.presetNameResId(preset.id));
-            }
-        }
-
-        private void configureTermuxAPIPreference(@NonNull Context context) {
-            Preference termuxAPIPreference = findPreference("termux_api");
-            if (termuxAPIPreference != null) {
-                TermuxAPIAppSharedPreferences preferences = TermuxAPIAppSharedPreferences.build(context, false);
-                // If failed to get app preferences, then likely app is not installed, so do not show its preference
-                termuxAPIPreference.setVisible(preferences != null);
-            }
-        }
-
-        private void configureTermuxFloatPreference(@NonNull Context context) {
-            Preference termuxFloatPreference = findPreference("termux_float");
-            if (termuxFloatPreference != null) {
-                TermuxFloatAppSharedPreferences preferences = TermuxFloatAppSharedPreferences.build(context, false);
-                // If failed to get app preferences, then likely app is not installed, so do not show its preference
-                termuxFloatPreference.setVisible(preferences != null);
-            }
-        }
-
-        private void configureTermuxTaskerPreference(@NonNull Context context) {
-            Preference termuxTaskerPreference = findPreference("termux_tasker");
-            if (termuxTaskerPreference != null) {
-                TermuxTaskerAppSharedPreferences preferences = TermuxTaskerAppSharedPreferences.build(context, false);
-                // If failed to get app preferences, then likely app is not installed, so do not show its preference
-                termuxTaskerPreference.setVisible(preferences != null);
-            }
-        }
-
-        private void configureTermuxWidgetPreference(@NonNull Context context) {
-            Preference termuxWidgetPreference = findPreference("termux_widget");
-            if (termuxWidgetPreference != null) {
-                TermuxWidgetAppSharedPreferences preferences = TermuxWidgetAppSharedPreferences.build(context, false);
-                // If failed to get app preferences, then likely app is not installed, so do not show its preference
-                termuxWidgetPreference.setVisible(preferences != null);
             }
         }
 
@@ -145,22 +200,6 @@ public class SettingsActivity extends AppCompatActivity {
             }
         }
 
-        private void configureStoragePreference(@NonNull Context context) {
-            Preference storagePreference = findPreference("storage");
-            if (storagePreference != null) {
-                // ~/storage exists once setup has run after granting access.
-                if (TermuxConstants.TERMUX_STORAGE_HOME_DIR.exists()) {
-                    storagePreference.setSummary(R.string.storage_preference_summary_granted);
-                }
-                storagePreference.setOnPreferenceClickListener(preference -> {
-                    Intent intent = new Intent(context, TermuxActivity.class);
-                    intent.putExtra(TermuxActivity.EXTRA_REQUEST_STORAGE_PERMISSION, true);
-                    context.startActivity(intent);
-                    return true;
-                });
-            }
-        }
-
         private void configureModelConfigPreference(@NonNull Context context) {
             Preference modelConfigPreference = findPreference("model_config");
             if (modelConfigPreference != null) {
@@ -178,6 +217,99 @@ public class SettingsActivity extends AppCompatActivity {
                     context.startActivity(new Intent(context, AiAgentSettingsActivity.class));
                     return true;
                 });
+            }
+        }
+
+        // --------------------------------------------------------------
+        // External storage (handled here, no bounce through TermuxActivity)
+        // --------------------------------------------------------------
+
+        private void configureStoragePreference() {
+            Preference storagePreference = findPreference("storage");
+            if (storagePreference == null) return;
+            refreshStorageSummary();
+            storagePreference.setOnPreferenceClickListener(preference -> {
+                onStoragePreferenceClicked();
+                return true;
+            });
+        }
+
+        /** Summary follows the actual permission state, refreshed on
+         *  every resume (e.g. after granting access in system settings)
+         *  instead of the old one-shot "~/storage exists" check. */
+        private void refreshStorageSummary() {
+            Preference storagePreference = findPreference("storage");
+            if (storagePreference == null) return;
+            storagePreference.setSummary(isStorageAccessGranted()
+                ? R.string.storage_preference_summary_granted
+                : R.string.storage_preference_summary_not_granted);
+        }
+
+        private boolean isStorageAccessGranted() {
+            Context context = getContext();
+            if (context == null) return false;
+            boolean externalStorageManager = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && Environment.isExternalStorageManager();
+            boolean legacyWriteGranted = ContextCompat.checkSelfPermission(context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+            return SettingsActivity.isStorageAccessGranted(Build.VERSION.SDK_INT,
+                externalStorageManager, legacyWriteGranted);
+        }
+
+        private void onStoragePreferenceClicked() {
+            Context context = getContext();
+            if (context == null) return;
+            if (isStorageAccessGranted()) {
+                // Already granted: say so, and make sure ~/storage links
+                // exist (setupStorageSymlinks runs its own thread).
+                TermuxInstaller.setupStorageSymlinks(context);
+                refreshStorageSummary();
+                Toast.makeText(context, R.string.storage_preference_already_granted,
+                    Toast.LENGTH_SHORT).show();
+                return;
+            }
+            mStorageRequestPending = true;
+            if (usesManageAllFilesAccess(Build.VERSION.SDK_INT)) {
+                Intent intent = new Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                intent.setData(Uri.parse("package:" + context.getPackageName()));
+                try {
+                    mManageStorageLauncher.launch(intent);
+                } catch (ActivityNotFoundException e) {
+                    // Some OEM builds lack the per-app screen; fall back
+                    // to the list of all apps with all-files access.
+                    try {
+                        mManageStorageLauncher.launch(new Intent(
+                            Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                    } catch (ActivityNotFoundException e2) {
+                        mStorageRequestPending = false;
+                        Toast.makeText(context,
+                            R.string.storage_preference_request_failed,
+                            Toast.LENGTH_LONG).show();
+                    }
+                }
+            } else {
+                mLegacyStorageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+            }
+        }
+
+        /** A storage request launched from this screen has returned:
+         *  read the real permission state, set up ~/storage links on
+         *  grant, and tell the user either way. Runs at most once per
+         *  request (the pending flag is cleared first). */
+        private void onStorageRequestReturned() {
+            if (!mStorageRequestPending) return;
+            mStorageRequestPending = false;
+            Context context = getContext();
+            if (context == null) return;
+            refreshStorageSummary();
+            if (isStorageAccessGranted()) {
+                TermuxInstaller.setupStorageSymlinks(context);
+                Toast.makeText(context, R.string.storage_preference_granted,
+                    Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(context, R.string.storage_preference_not_granted,
+                    Toast.LENGTH_LONG).show();
             }
         }
     }
