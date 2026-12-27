@@ -3,18 +3,26 @@
 offline version-history snapshot shown when a live fetch fails).
 
 Uses exactly the same sources as AiAgentUtils.fetchVersionHistory:
-- pi / dsh / opencode / claude: npm registry "time" map, newest first
-  (opencode skips 0.0.0-dev-* builds), npmmirror as fallback.
-- codex / agy / hermes: GitHub releases list, drafts/prereleases
-  skipped (hermes also skips canary tags; codex prefers the release
-  "name", falling back to tag_name minus "rust-v").
+- pi / dsh / opencode / claude / codex: npm registry "time" map,
+  newest first (opencode skips 0.0.0-dev-* builds; codex keeps plain
+  stable versions only — @openai/codex also publishes alpha builds
+  and per-platform variants like 0.180.0-linux-arm64), npmmirror as
+  fallback registry. Codex falls back to the GitHub releases list
+  when npm yields nothing: unauthenticated api.github.com is rate
+  limited (403) on many networks, which is why npm is primary.
+- agy / hermes: GitHub releases list, drafts/prereleases skipped
+  (hermes also skips canary tags).
 
 Fail-soft by design, so CI can run it before building without ever
 breaking a release: an agent whose fetch fails keeps its previous
 bundled entries, and if nothing could be fetched at all the file is
-left untouched and the script exits non-zero. No version is ever
-invented — entries come only from the live sources above or from the
-previous snapshot.
+left untouched and the script exits non-zero. The top-level
+"generated" date only advances when every agent fetched fresh data;
+if any entries were preserved from the previous snapshot, the
+previous date is kept so the snapshot never claims to be fresher
+than its stalest entries. No version is ever invented — entries
+come only from the live sources above or from the previous
+snapshot.
 
 Usage: python3 scripts/update-aiagents-versions.py [--check]
   --check  fetch and print what would change, write nothing.
@@ -33,17 +41,24 @@ MAX_VERSIONS = 3
 TIMEOUT = 30
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+([-.+][0-9A-Za-z-.+]+)?$")
 
+# npm filter modes, mirroring AiAgentUtils.NpmVersionFilter:
+# "all" keeps prereleases (dsh ships alpha versions as its newest),
+# "skip_dev" drops opencode's 0.0.0-dev-* builds, "stable_only"
+# drops every version containing '-' (codex alpha/platform variants).
 NPM_AGENTS = {
-    "pi": ("@earendil-works/pi-coding-agent", False),
-    "dsh": ("@deepseek-ai/dsh", False),
-    "opencode": ("@opencode/cli", True),
-    "claude": ("@anthropic-ai/claude-code", False),
+    "pi": ("@earendil-works/pi-coding-agent", "all"),
+    "dsh": ("@deepseek-ai/dsh", "all"),
+    "opencode": ("@opencode/cli", "skip_dev"),
+    "codex": ("@openai%2Fcodex", "stable_only"),
+    "claude": ("@anthropic-ai/claude-code", "all"),
 }
 GITHUB_AGENTS = {
-    "codex": ("openai/codex", True, False),
     "agy": ("google-antigravity/antigravity-cli", False, False),
     "hermes": ("NousResearch/hermes-agent", False, True),
 }
+# Codex's GitHub fallback when npm yields nothing (repo, prefer_name,
+# skip_canary), mirroring AiAgentUtils.fetchCodexHistory.
+CODEX_GITHUB_FALLBACK = ("openai/codex", True, False)
 # Order in the written file (matches the historical snapshot).
 AGENT_ORDER = ["pi", "dsh", "opencode", "codex", "claude", "agy", "hermes"]
 
@@ -62,7 +77,15 @@ def valid_version(version):
     return version if VERSION_RE.match(version) else ""
 
 
-def npm_history(package, skip_dev):
+def npm_version_accepted(version, mode):
+    if mode == "skip_dev":
+        return not version.startswith("0.0.0-dev")
+    if mode == "stable_only":
+        return "-" not in version
+    return True
+
+
+def npm_history(package, mode):
     last_error = None
     for registry in ("https://registry.npmjs.org/", "https://registry.npmmirror.com/"):
         try:
@@ -72,7 +95,7 @@ def npm_history(package, skip_dev):
             for version, when in times.items():
                 if version in ("created", "modified"):
                     continue
-                if skip_dev and version.startswith("0.0.0-dev"):
+                if not npm_version_accepted(version, mode):
                     continue
                 if valid_version(version) and when:
                     dated.append((valid_version(version), when))
@@ -113,9 +136,12 @@ def github_history(repo, prefer_name, skip_canary):
 def main():
     check_only = "--check" in sys.argv[1:]
     previous = {}
+    previous_generated = ""
     if TARGET.is_file():
         try:
-            previous = json.loads(TARGET.read_text(encoding="utf-8")).get("history", {})
+            snapshot = json.loads(TARGET.read_text(encoding="utf-8"))
+            previous = snapshot.get("history", {})
+            previous_generated = snapshot.get("generated", "") or ""
         except Exception:  # noqa: BLE001 - a corrupt snapshot is rebuilt
             previous = {}
 
@@ -123,9 +149,15 @@ def main():
     fetched = 0
     for agent_id in AGENT_ORDER:
         try:
-            if agent_id in NPM_AGENTS:
-                package, skip_dev = NPM_AGENTS[agent_id]
-                entries = npm_history(package, skip_dev)
+            if agent_id == "codex":
+                package, mode = NPM_AGENTS[agent_id]
+                try:
+                    entries = npm_history(package, mode)
+                except Exception:  # noqa: BLE001 - GitHub fallback
+                    entries = github_history(*CODEX_GITHUB_FALLBACK)
+            elif agent_id in NPM_AGENTS:
+                package, mode = NPM_AGENTS[agent_id]
+                entries = npm_history(package, mode)
             else:
                 repo, prefer_name, skip_canary = GITHUB_AGENTS[agent_id]
                 entries = github_history(repo, prefer_name, skip_canary)
@@ -145,8 +177,17 @@ def main():
         print(f"--check: {fetched}/{len(AGENT_ORDER)} agents fetched, nothing written")
         return 0
 
+    # Only claim a fresh snapshot when every agent really refreshed;
+    # preserved entries keep the previous generated date.
+    if fetched == len(AGENT_ORDER):
+        generated = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    else:
+        generated = previous_generated
+        print(f"only {fetched}/{len(AGENT_ORDER)} agents refreshed; "
+              f"keeping generated date {generated or '(none)'}",
+              file=sys.stderr)
     snapshot = {
-        "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "generated": generated,
         "history": {agent_id: history[agent_id] for agent_id in AGENT_ORDER
                     if agent_id in history},
     }

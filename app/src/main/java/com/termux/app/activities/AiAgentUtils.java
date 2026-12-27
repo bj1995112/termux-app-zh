@@ -1144,8 +1144,13 @@ public final class AiAgentUtils {
      * - Pi / dsh / OpenCode: newest by publish time from the full npm
      *   metadata's "time" object (same fetch as the version history;
      *   OpenCode skips 0.0.0-dev-* builds).
-     * - Codex: GitHub releases/latest, "name" (plain version); fallback
-     *   strips the "rust-v" prefix from "tag_name".
+     * - Codex: the @openai/codex npm package mirrors the GitHub
+     *   releases, so latest is the newest plain stable version in its
+     *   npm "time" object (alpha and platform-suffixed versions such
+     *   as 0.180.0-linux-arm64 are skipped); GitHub releases/latest is
+     *   only a fallback — unauthenticated api.github.com is rate
+     *   limited (403) on many user networks, while the npm registries
+     *   (npmmirror in particular) are not.
      * - Claude Code: plain-text version at downloads.claude.ai.
      * - agy: the release manifest the official installer itself reads
      *   (glibc vs musl manifest by distro; Alpine is musl).
@@ -1161,7 +1166,8 @@ public final class AiAgentUtils {
                 case "pi":
                 case "dsh":
                 case "opencode":
-                    return fetchNpmLatest(def.npmPackage, "opencode".equals(def.id));
+                    return fetchNpmLatest(def.npmPackage, "opencode".equals(def.id)
+                        ? NpmVersionFilter.SKIP_DEV : NpmVersionFilter.ALL);
                 case "codex":
                     return fetchCodexLatest();
                 case "claude":
@@ -1180,16 +1186,35 @@ public final class AiAgentUtils {
         }
     }
 
-    /** Newest npm version by publish time (Pi, dsh, OpenCode): the first
-     * entry of the same history fetchNpmHistory returns, so "latest"
-     * here and the version-history list can never disagree. The npm
-     * "latest" dist-tag is NOT used: for dsh it still points at
-     * 0.2.2-rc.5 while 0.2.3-alpha.3 is newer by time. OpenCode skips
-     * 0.0.0-dev-* builds, as the history does. */
-    private static String fetchNpmLatest(String npmPackage, boolean skipDevVersions) {
+    /** Which npm versions a history/latest fetch keeps. ALL keeps
+     *  prereleases (dsh legitimately ships 0.2.3-alpha.3 as its newest
+     *  version); SKIP_DEV drops OpenCode's 0.0.0-dev-* builds;
+     *  STABLE_ONLY drops every version containing '-' — Codex's npm
+     *  package also publishes alpha builds and per-platform variants
+     *  (0.180.0-linux-arm64) that must never be offered as releases.
+     *  Package-private for unit tests. */
+    enum NpmVersionFilter { ALL, SKIP_DEV, STABLE_ONLY }
+
+    /** True when an npm version passes the filter. Package-private
+     *  for unit tests. */
+    static boolean npmVersionAccepted(String version, NpmVersionFilter filter) {
+        if (version == null || version.isEmpty()) return false;
+        if (filter == NpmVersionFilter.SKIP_DEV)
+            return !version.startsWith("0.0.0-dev");
+        if (filter == NpmVersionFilter.STABLE_ONLY)
+            return version.indexOf('-') < 0;
+        return true;
+    }
+
+    /** Newest npm version by publish time (Pi, dsh, OpenCode, Codex):
+     *  the first entry of the same history fetchNpmHistory returns, so
+     *  "latest" here and the version-history list can never disagree.
+     *  The npm "latest" dist-tag is NOT used: for dsh it still points
+     *  at 0.2.2-rc.5 while 0.2.3-alpha.3 is newer by time. */
+    private static String fetchNpmLatest(String npmPackage, NpmVersionFilter filter) {
         if (npmPackage == null || npmPackage.isEmpty()) return "";
         try {
-            HistoryResult history = fetchNpmHistory(npmPackage, skipDevVersions);
+            HistoryResult history = fetchNpmHistory(npmPackage, filter);
             if (history.entries.isEmpty()) return "";
             return history.entries.get(0).version;
         } catch (Exception e) {
@@ -1198,9 +1223,22 @@ public final class AiAgentUtils {
         }
     }
 
+    /** The @openai/codex npm package (URL-encoded scope), the primary
+     *  Codex version source; see fetchLatestVersion. */
+    private static final String CODEX_NPM_PACKAGE = "@openai%2Fcodex";
+
+    /** Codex latest: npm first (stable versions only), GitHub
+     *  releases/latest only when npm yields nothing. */
+    private static String fetchCodexLatest() {
+        String npmLatest = fetchNpmLatest(CODEX_NPM_PACKAGE,
+            NpmVersionFilter.STABLE_ONLY);
+        if (!npmLatest.isEmpty()) return npmLatest;
+        return fetchCodexGithubLatest();
+    }
+
     /** GitHub releases/latest for Codex: prefer "name" (a plain version
      * like "0.171.0"); fall back to "tag_name" minus its "rust-v" prefix. */
-    private static String fetchCodexLatest() {
+    private static String fetchCodexGithubLatest() {
         try {
             String body = fetchUrlText("https://api.github.com/repos/openai/codex/releases/latest");
             if (body == null) return "";
@@ -1355,11 +1393,16 @@ public final class AiAgentUtils {
      *
      * Sources (all verified live 2026-11-22, see agent-version-history-v2
      * design.md §1):
-     * - Pi / dsh / OpenCode / Claude: the full npm metadata's "time"
-     *   object, newest first; OpenCode skips 0.0.0-dev-* builds. Primary
+     * - Pi / dsh / OpenCode / Claude / Codex: the full npm metadata's
+     *   "time" object, newest first; OpenCode skips 0.0.0-dev-* builds
+     *   and Codex keeps plain stable versions only (its npm package
+     *   also carries alpha and per-platform variants). Primary
      *   registry.npmjs.org, fallback registry.npmmirror.com (same JSON
-     *   shape, verified: identical top 3 for all four packages).
-     * - Codex / Hermes / agy: the GitHub releases list (?per_page=20),
+     *   shape). Codex falls back to the GitHub releases list below when
+     *   npm yields nothing: unauthenticated api.github.com 403s on
+     *   rate-limited user networks, which is why npm is primary.
+     * - Hermes / agy (and Codex as fallback): the GitHub releases list
+     *   (?per_page=20),
      *   newest first; drafts and prereleases are skipped, and for Hermes
      *   any tag containing "canary" is skipped too. Fallback is the
      *   releases.atom feed (no auth, no rate-limit counter): tag from the
@@ -1378,13 +1421,12 @@ public final class AiAgentUtils {
                 case "dsh":
                 case "opencode":
                     return fetchNpmHistory(def.npmPackage,
-                        "opencode".equals(def.id));
+                        "opencode".equals(def.id)
+                            ? NpmVersionFilter.SKIP_DEV : NpmVersionFilter.ALL);
                 case "claude":
-                    return fetchNpmHistory(def.npmPackage, false);
+                    return fetchNpmHistory(def.npmPackage, NpmVersionFilter.ALL);
                 case "codex":
-                    return fetchGithubReleaseHistory(
-                        "https://api.github.com/repos/openai/codex/releases?per_page=20",
-                        true, false);
+                    return fetchCodexHistory();
                 case "agy":
                     return fetchGithubReleaseHistory(
                         "https://api.github.com/repos/google-antigravity/antigravity-cli/releases?per_page=20",
@@ -1402,23 +1444,39 @@ public final class AiAgentUtils {
         }
     }
 
+    /** Codex history: @openai/codex on npm first (stable versions
+     *  only), GitHub releases (+ atom) as fallback. When both fail,
+     *  the npm failure is reported — it is the primary source, and a
+     *  GitHub 403 on top of it would only mislead. */
+    private static HistoryResult fetchCodexHistory() {
+        HistoryResult npm = fetchNpmHistory(CODEX_NPM_PACKAGE,
+            NpmVersionFilter.STABLE_ONLY);
+        if (!npm.entries.isEmpty()) return npm;
+        HistoryResult github = fetchGithubReleaseHistory(
+            "https://api.github.com/repos/openai/codex/releases?per_page=20",
+            true, false);
+        if (!github.entries.isEmpty()) return github;
+        return npm.error.isEmpty() ? github : npm;
+    }
+
     /** npm full metadata: "time" maps version -> first-publish time
      * (ISO 8601, so a plain string sort is chronological). Newest first,
-     * at most MAX_HISTORY_VERSIONS, skipping dev builds when asked and
-     * anything that does not parse as a version. Primary registry first,
+     * at most MAX_HISTORY_VERSIONS, keeping only versions the filter
+     * accepts and that parse as versions. Primary registry first,
      * npmmirror once on failure (same shape). */
-    private static HistoryResult fetchNpmHistory(String npmPackage, boolean skipDevVersions) {
+    private static HistoryResult fetchNpmHistory(String npmPackage,
+            NpmVersionFilter filter) {
         if (npmPackage == null || npmPackage.isEmpty()) return HistoryResult.failure("empty");
         HistoryResult primary = fetchNpmHistoryFrom(
-            "https://registry.npmjs.org/" + npmPackage, skipDevVersions);
+            "https://registry.npmjs.org/" + npmPackage, filter);
         if (!primary.entries.isEmpty()) return primary;
         HistoryResult mirror = fetchNpmHistoryFrom(
-            "https://registry.npmmirror.com/" + npmPackage, skipDevVersions);
+            "https://registry.npmmirror.com/" + npmPackage, filter);
         if (!mirror.entries.isEmpty()) return mirror;
         return primary.error.isEmpty() ? mirror : primary;
     }
 
-    private static HistoryResult fetchNpmHistoryFrom(String url, boolean skipDevVersions) {
+    private static HistoryResult fetchNpmHistoryFrom(String url, NpmVersionFilter filter) {
         FetchResult fetched = fetchUrlResult(url);
         if (fetched.body == null) return HistoryResult.failure(fetched.error);
         try {
@@ -1429,7 +1487,7 @@ public final class AiAgentUtils {
             while (versions.hasNext()) {
                 String version = versions.next();
                 if ("created".equals(version) || "modified".equals(version)) continue;
-                if (skipDevVersions && version.startsWith("0.0.0-dev")) continue;
+                if (!npmVersionAccepted(version, filter)) continue;
                 String when = time.optString(version, "");
                 if (when.isEmpty() || validatedVersion(version).isEmpty()) continue;
                 dated.add(new String[]{version, when});
@@ -1628,9 +1686,10 @@ public final class AiAgentUtils {
     /** True when an agent's "latest version" is by construction the
      *  first entry of its version history, so a check that already
      *  fetched the history must not fetch latest again:
-     *  - pi / dsh / opencode: fetchLatestVersion IS the npm history's
-     *    first entry (fetchNpmLatest);
-     *  - codex / hermes: latest is GitHub releases/latest, the newest
+     *  - pi / dsh / opencode / codex: fetchLatestVersion IS the npm
+     *    history's first entry (fetchNpmLatest; Codex's GitHub fallback
+     *    likewise puts the newest stable release first);
+     *  - hermes: latest is GitHub releases/latest, the newest
      *    non-prerelease release — the same entry the history list
      *    (releases?per_page=20, drafts/prereleases skipped) puts first.
      *  Not derivable: claude (latest is the plain-text file at

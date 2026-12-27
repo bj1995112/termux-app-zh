@@ -59,6 +59,42 @@ public class AiAgentVersionDataTest {
     }
 
     @Test
+    public void stableOnlyFilterSkipsCodexAlphaAndPlatformVariants() {
+        // @openai/codex publishes alpha builds and per-platform
+        // variants alongside plain stable releases; only the plain
+        // stable versions may be offered.
+        Assert.assertTrue(AiAgentUtils.npmVersionAccepted(
+            "0.180.0", AiAgentUtils.NpmVersionFilter.STABLE_ONLY));
+        Assert.assertTrue(AiAgentUtils.npmVersionAccepted(
+            "0.179.1", AiAgentUtils.NpmVersionFilter.STABLE_ONLY));
+        Assert.assertFalse(AiAgentUtils.npmVersionAccepted(
+            "0.181.0-alpha.24", AiAgentUtils.NpmVersionFilter.STABLE_ONLY));
+        Assert.assertFalse(AiAgentUtils.npmVersionAccepted(
+            "0.180.0-linux-arm64", AiAgentUtils.NpmVersionFilter.STABLE_ONLY));
+        Assert.assertFalse(AiAgentUtils.npmVersionAccepted(
+            "0.180.0-darwin-arm64", AiAgentUtils.NpmVersionFilter.STABLE_ONLY));
+    }
+
+    @Test
+    public void otherFiltersKeepPrereleases() {
+        // dsh legitimately ships prereleases as its newest version:
+        // the ALL filter must keep them (stable-only is codex-only).
+        Assert.assertTrue(AiAgentUtils.npmVersionAccepted(
+            "0.2.3-alpha.3", AiAgentUtils.NpmVersionFilter.ALL));
+        Assert.assertTrue(AiAgentUtils.npmVersionAccepted(
+            "0.4.0-rc.1", AiAgentUtils.NpmVersionFilter.ALL));
+        // OpenCode dev builds are dropped, its prereleases are not.
+        Assert.assertFalse(AiAgentUtils.npmVersionAccepted(
+            "0.0.0-dev-20261201", AiAgentUtils.NpmVersionFilter.SKIP_DEV));
+        Assert.assertTrue(AiAgentUtils.npmVersionAccepted(
+            "2.6.7", AiAgentUtils.NpmVersionFilter.SKIP_DEV));
+        Assert.assertFalse(AiAgentUtils.npmVersionAccepted(
+            null, AiAgentUtils.NpmVersionFilter.ALL));
+        Assert.assertFalse(AiAgentUtils.npmVersionAccepted(
+            "", AiAgentUtils.NpmVersionFilter.STABLE_ONLY));
+    }
+
+    @Test
     public void historyFreshnessIsPerAgent() {
         long now = 1_800_000_000_000L;
         long hour = 60L * 60L * 1000L;
