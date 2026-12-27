@@ -71,6 +71,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -1624,6 +1625,51 @@ public final class AiAgentUtils {
         return fetched;
     }
 
+    /** True when an agent's "latest version" is by construction the
+     *  first entry of its version history, so a check that already
+     *  fetched the history must not fetch latest again:
+     *  - pi / dsh / opencode: fetchLatestVersion IS the npm history's
+     *    first entry (fetchNpmLatest);
+     *  - codex / hermes: latest is GitHub releases/latest, the newest
+     *    non-prerelease release — the same entry the history list
+     *    (releases?per_page=20, drafts/prereleases skipped) puts first.
+     *  Not derivable: claude (latest is the plain-text file at
+     *  downloads.claude.ai, history is npm) and agy (latest is the
+     *  installer manifest, history is GitHub releases) — those keep
+     *  their separate latest fetch. Package-private for unit tests. */
+    static boolean latestDerivableFromHistory(String agentId) {
+        if (agentId == null) return false;
+        switch (agentId) {
+            case "pi":
+            case "dsh":
+            case "opencode":
+            case "codex":
+            case "hermes":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** Latest versions derived from freshly fetched histories, for the
+     *  agents where that is valid (see latestDerivableFromHistory).
+     *  Agents whose history fetch failed or came back empty contribute
+     *  nothing — the caller fetches their latest separately.
+     *  Package-private for unit tests. */
+    static Map<String, String> deriveLatestFromHistories(
+            Map<String, HistoryResult> historyResults) {
+        Map<String, String> derived = new HashMap<>();
+        if (historyResults == null) return derived;
+        for (Map.Entry<String, HistoryResult> entry : historyResults.entrySet()) {
+            if (!latestDerivableFromHistory(entry.getKey())) continue;
+            HistoryResult result = entry.getValue();
+            if (result == null || result.entries.isEmpty()) continue;
+            String top = result.entries.get(0).version;
+            if (top != null && !top.isEmpty()) derived.put(entry.getKey(), top);
+        }
+        return derived;
+    }
+
     /** True when the app can install a pinned (older) version of this
      * agent. Hermes is view-only: its releases carry no installable
      * package for a pinned version and its installer only knows the
@@ -1653,12 +1699,22 @@ public final class AiAgentUtils {
         return fetchUrlResult(urlString).body;
     }
 
+    /** In-memory conditional-request cache: url -> {etag, body}. A 304
+     *  answer reuses the cached body; GitHub does not count 304s
+     *  against the unauthenticated rate limit, which is the whole
+     *  point (Codex/Hermes/agy histories hit api.github.com). Bodies
+     *  are stored decoded, so gzip handling is unaffected. Process
+     *  lifetime only — the on-disk UpdateCache is the durable layer. */
+    private static final Map<String, String[]> ETAG_CACHE = new ConcurrentHashMap<>();
+
     /** One HTTPS GET with its failure reason. The taxonomy is small on
      * purpose: SocketTimeoutException -> "timeout", UnknownHostException
      * or any other IOException (refused/reset mid-read) -> "no-network",
      * HTTP 403 -> "http-403", any other non-200 status or an empty body
      * -> "empty" (the real status is logged). JSON problems are NOT
-     * reported here — a 200 with a bad body is the caller's "parse-error". */
+     * reported here — a 200 with a bad body is the caller's "parse-error".
+     * Sends If-None-Match when a previous response for the same URL
+     * carried an ETag; a 304 returns the cached body as success. */
     private static FetchResult fetchUrlResult(String urlString) {
         HttpURLConnection connection = null;
         try {
@@ -1669,7 +1725,14 @@ public final class AiAgentUtils {
             connection.setRequestProperty("User-Agent", "termux-app-zh-aiagents/1.0");
             connection.setRequestProperty("Accept", "application/json, text/plain, */*");
             connection.setRequestProperty("Accept-Encoding", "gzip");
+            String[] cached = ETAG_CACHE.get(urlString);
+            if (cached != null && cached[0] != null && !cached[0].isEmpty()) {
+                connection.setRequestProperty("If-None-Match", cached[0]);
+            }
             int status = connection.getResponseCode();
+            if (status == HttpURLConnection.HTTP_NOT_MODIFIED && cached != null) {
+                return new FetchResult(cached[1], "");
+            }
             if (status == HttpURLConnection.HTTP_FORBIDDEN) {
                 Log.w(LOG_TAG, "Fetch forbidden (403) for " + urlString);
                 return new FetchResult(null, "http-403");
@@ -1684,6 +1747,12 @@ public final class AiAgentUtils {
             }
             String body = readStream(in);
             if (body == null || body.isEmpty()) return new FetchResult(null, "empty");
+            String etag = connection.getHeaderField("ETag");
+            if (etag != null && !etag.isEmpty()) {
+                ETAG_CACHE.put(urlString, new String[]{etag, body});
+            } else {
+                ETAG_CACHE.remove(urlString);
+            }
             return new FetchResult(body, "");
         } catch (SocketTimeoutException e) {
             Log.w(LOG_TAG, "Fetch timed out for " + urlString, e);
@@ -1717,31 +1786,51 @@ public final class AiAgentUtils {
     // ------------------------------------------------------------------
 
     /** One cached check: when it ran, the latest version per agent id,
-     * and — since the version-history round — when the histories were
-     * last fetched and the history per agent id (newest first, at most
-     * MAX_HISTORY_VERSIONS, each entry a {"version", "date"} object).
-     * Latest and history have separate clocks: latest is re-checked
-     * hourly, history daily (see HISTORY_CACHE_VALID_MS). Old caches
-     * without the history fields load as "no history"; v1 caches whose
-     * history entries are plain strings (no dates) are dropped outright
-     * — a string entry is never parsed as a date — so the format stays
+     * and — since the version-history round — when each agent's history
+     * was last fetched and the history per agent id (newest first, at
+     * most MAX_HISTORY_VERSIONS, each entry a {"version", "date"}
+     * object). Latest and history have separate clocks: latest is
+     * re-checked hourly, history daily (see HISTORY_CACHE_VALID_MS).
+     * History timestamps are per agent (historyCheckedAtByAgent): one
+     * agent's refresh must not make another agent's stale history look
+     * fresh. The old global historyCheckedAt is still read (it applies
+     * to every entry of an old cache) and still written (as the newest
+     * per-agent time) so older builds keep working. Old caches without
+     * the history fields load as "no history"; v1 caches whose history
+     * entries are plain strings (no dates) are dropped outright — a
+     * string entry is never parsed as a date — so the format stays
      * backward compatible and loadUpdateCache never crashes on them. */
     public static final class UpdateCache {
         public final long checkedAt;
         public final Map<String, String> latest;
+        /** Newest per-agent history fetch time (legacy global clock). */
         public final long historyCheckedAt;
+        public final Map<String, Long> historyCheckedAtByAgent;
         public final Map<String, List<VersionEntry>> history;
 
         UpdateCache(long checkedAt, Map<String, String> latest) {
-            this(checkedAt, latest, 0, new HashMap<String, List<VersionEntry>>());
+            this(checkedAt, latest, 0, new HashMap<String, Long>(),
+                new HashMap<String, List<VersionEntry>>());
         }
 
         UpdateCache(long checkedAt, Map<String, String> latest,
-                    long historyCheckedAt, Map<String, List<VersionEntry>> history) {
+                    long historyCheckedAt, Map<String, Long> historyCheckedAtByAgent,
+                    Map<String, List<VersionEntry>> history) {
             this.checkedAt = checkedAt;
             this.latest = latest;
             this.historyCheckedAt = historyCheckedAt;
+            this.historyCheckedAtByAgent = historyCheckedAtByAgent == null
+                ? new HashMap<String, Long>() : historyCheckedAtByAgent;
             this.history = history;
+        }
+
+        /** When this agent's history was last fetched (epoch ms, 0 =
+         *  never / unknown). Falls back to the legacy global clock for
+         *  entries written before per-agent timestamps existed. */
+        public long historyCheckedAtFor(String agentId) {
+            Long at = agentId == null ? null : historyCheckedAtByAgent.get(agentId);
+            if (at != null && at > 0) return at;
+            return history.containsKey(agentId) ? historyCheckedAt : 0;
         }
     }
 
@@ -1765,6 +1854,16 @@ public final class AiAgentUtils {
                 }
             }
             long historyCheckedAt = root.optLong("historyCheckedAt", 0);
+            Map<String, Long> historyCheckedAtByAgent = new HashMap<>();
+            JSONObject historyTimes = root.optJSONObject("historyCheckedAtByAgent");
+            if (historyTimes != null) {
+                Iterator<String> ids = historyTimes.keys();
+                while (ids.hasNext()) {
+                    String id = ids.next();
+                    long at = historyTimes.optLong(id, 0);
+                    if (at > 0) historyCheckedAtByAgent.put(id, at);
+                }
+            }
             JSONObject histories = root.optJSONObject("history");
             if (histories != null) {
                 Iterator<String> ids = histories.keys();
@@ -1800,7 +1899,15 @@ public final class AiAgentUtils {
                     }
                 }
             }
-            return new UpdateCache(checkedAt, latest, historyCheckedAt, history);
+            // Old caches have only the global clock: it applies to
+            // every history entry they carry.
+            for (String id : history.keySet()) {
+                if (!historyCheckedAtByAgent.containsKey(id) && historyCheckedAt > 0) {
+                    historyCheckedAtByAgent.put(id, historyCheckedAt);
+                }
+            }
+            return new UpdateCache(checkedAt, latest, historyCheckedAt,
+                historyCheckedAtByAgent, history);
         } catch (Exception e) {
             Log.w(LOG_TAG, "Failed to read update cache", e);
             return new UpdateCache(0, latest);
@@ -1813,28 +1920,57 @@ public final class AiAgentUtils {
             && System.currentTimeMillis() - checkedAt < UPDATE_CACHE_VALID_MS;
     }
 
-    /** True when the version histories were fetched within the last 24 hours. */
-    public static boolean isHistoryCacheValid(long historyCheckedAt) {
+    /** True when a history fetched at historyCheckedAt is still fresh
+     *  at now (within HISTORY_CACHE_VALID_MS). Pure; unit-tested. */
+    static boolean isHistoryCacheValidAt(long historyCheckedAt, long now) {
         return historyCheckedAt > 0
-            && System.currentTimeMillis() - historyCheckedAt < HISTORY_CACHE_VALID_MS;
+            && now - historyCheckedAt < HISTORY_CACHE_VALID_MS;
+    }
+
+    /** True when this agent's cached history was fetched within the
+     *  last 24 hours. Per agent: another agent's refresh does not
+     *  extend this one's freshness. */
+    public static boolean isHistoryCacheValid(UpdateCache cache, String agentId) {
+        return cache != null && isHistoryCacheValidAt(
+            cache.historyCheckedAtFor(agentId), System.currentTimeMillis());
+    }
+
+    /** Per-agent history timestamps after saving freshly fetched
+     *  histories: only the agents present (with entries) in the fresh
+     *  map advance to now; everyone else keeps their old time, so a
+     *  failed or skipped agent never looks freshly checked. */
+    private static Map<String, Long> advancedHistoryTimes(UpdateCache current,
+            Map<String, List<VersionEntry>> freshHistory) {
+        Map<String, Long> times = new HashMap<>(current.historyCheckedAtByAgent);
+        if (freshHistory != null) {
+            long now = System.currentTimeMillis();
+            for (Map.Entry<String, List<VersionEntry>> entry : freshHistory.entrySet()) {
+                if (entry.getValue() != null && !entry.getValue().isEmpty()) {
+                    times.put(entry.getKey(), now);
+                }
+            }
+        }
+        return times;
     }
 
     /** Save latest versions with "now" as the check time (AtomicFile, same
      * as the distro list cache). Callers pass the merged map: freshly
      * fetched values overwrite the old cache, failed fetches keep theirs.
-     * The cached histories and their check time are preserved untouched. */
+     * The cached histories and their check times are preserved untouched. */
     public static void saveUpdateCache(Map<String, String> latest) {
         UpdateCache current = loadUpdateCache();
         Map<String, String> merged = new HashMap<>(current.latest);
         if (latest != null) merged.putAll(latest);
         saveUpdateCacheInternal(merged, current.history,
-            System.currentTimeMillis(), current.historyCheckedAt);
+            System.currentTimeMillis(), current.historyCheckedAtByAgent);
     }
 
     /** Save latest versions together with freshly fetched histories
      * (the "检查更新" path: one tap refreshes both). Either map may be
      * empty — an empty map keeps the cached side and does not advance
-     * its check time, so a failed history fetch never marks "checked". */
+     * its check time, so a failed history fetch never marks "checked".
+     * Only agents whose history is in the fresh map get a new
+     * per-agent history timestamp. */
     public static void saveUpdateCache(Map<String, String> latest,
             Map<String, List<VersionEntry>> history) {
         UpdateCache current = loadUpdateCache();
@@ -1845,8 +1981,7 @@ public final class AiAgentUtils {
         saveUpdateCacheInternal(mergedLatest, mergedHistory,
             latest != null && !latest.isEmpty()
                 ? System.currentTimeMillis() : current.checkedAt,
-            history != null && !history.isEmpty()
-                ? System.currentTimeMillis() : current.historyCheckedAt);
+            advancedHistoryTimes(current, history));
     }
 
     /** Save freshly fetched histories only (the expanded-row path):
@@ -1856,15 +1991,18 @@ public final class AiAgentUtils {
         Map<String, List<VersionEntry>> mergedHistory = new HashMap<>(current.history);
         if (history != null) mergedHistory.putAll(history);
         saveUpdateCacheInternal(current.latest, mergedHistory, current.checkedAt,
-            history != null && !history.isEmpty()
-                ? System.currentTimeMillis() : current.historyCheckedAt);
+            advancedHistoryTimes(current, history));
     }
 
     /** Write the cache file (AtomicFile, same as the distro list cache):
      * {"checkedAt": ..., "latest": {...}, "historyCheckedAt": ...,
-     * "history": {"pi": [{"version": "1.6.0", "date": "2026-11-20"}, ...], ...}}. */
+     * "historyCheckedAtByAgent": {"pi": ..., ...},
+     * "history": {"pi": [{"version": "1.6.0", "date": "2026-11-20"}, ...], ...}}.
+     * The legacy global historyCheckedAt is written as the newest
+     * per-agent time so older builds still read a sane clock. */
     private static void saveUpdateCacheInternal(Map<String, String> latest,
-            Map<String, List<VersionEntry>> history, long checkedAt, long historyCheckedAt) {
+            Map<String, List<VersionEntry>> history, long checkedAt,
+            Map<String, Long> historyCheckedAtByAgent) {
         try {
             JSONObject root = new JSONObject();
             root.put("checkedAt", checkedAt);
@@ -1875,7 +2013,18 @@ public final class AiAgentUtils {
                 }
             }
             root.put("latest", versions);
-            root.put("historyCheckedAt", historyCheckedAt);
+            long newestHistoryCheckedAt = 0;
+            JSONObject historyTimes = new JSONObject();
+            if (historyCheckedAtByAgent != null) {
+                for (Map.Entry<String, Long> entry : historyCheckedAtByAgent.entrySet()) {
+                    if (entry.getValue() == null || entry.getValue() <= 0) continue;
+                    historyTimes.put(entry.getKey(), entry.getValue().longValue());
+                    newestHistoryCheckedAt =
+                        Math.max(newestHistoryCheckedAt, entry.getValue());
+                }
+            }
+            root.put("historyCheckedAt", newestHistoryCheckedAt);
+            root.put("historyCheckedAtByAgent", historyTimes);
             JSONObject histories = new JSONObject();
             for (Map.Entry<String, List<VersionEntry>> entry : history.entrySet()) {
                 if (entry.getValue() == null || entry.getValue().isEmpty()) continue;
@@ -1920,6 +2069,20 @@ public final class AiAgentUtils {
      * empty map. The expanded row uses it only when a live history fetch
      * fails AND there is no cache — live results always win when available,
      * and bundled entries are never written into the cache. */
+    /** "generated" date (YYYY-MM-DD) of the bundled offline snapshot,
+     *  cached after the first read; "" when unknown. Shown next to the
+     *  offline-data label so the user can tell how stale it is. */
+    private static volatile String sBundledHistoryGeneratedDate;
+
+    public static String loadBundledHistoryGeneratedDate(Context context) {
+        String cached = sBundledHistoryGeneratedDate;
+        if (cached != null) return cached;
+        // Reading the history populates the date as a side effect.
+        loadBundledHistory(context);
+        cached = sBundledHistoryGeneratedDate;
+        return cached == null ? "" : cached;
+    }
+
     public static Map<String, List<VersionEntry>> loadBundledHistory(Context context) {
         Map<String, List<VersionEntry>> result = new HashMap<>();
         if (context == null) return result;
@@ -1928,6 +2091,8 @@ public final class AiAgentUtils {
             in = context.getAssets().open("aiagents-versions.json");
             String body = readStream(in);
             JSONObject root = new JSONObject(body);
+            sBundledHistoryGeneratedDate =
+                validDate(root.optString("generated", "").trim());
             JSONObject history = root.optJSONObject("history");
             if (history == null) return result;
             Iterator<String> ids = history.keys();

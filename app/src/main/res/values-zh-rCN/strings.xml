@@ -345,7 +345,11 @@
     <string name="aiagents_downgrade_agy_note">提醒：agy 二进制自带后台自更新，装旧版后它可能自己升回最新版。</string>
     <string name="aiagents_version_not_supported">%1$s 暂不支持安装旧版本</string>
     <string name="aiagents_retry">重试</string>
+    <string name="aiagents_refresh">重新获取</string>
     <string name="aiagents_offline_data">离线数据</string>
+    <string name="aiagents_offline_data_with_date">离线数据（%1$s 生成）</string>
+    <string name="aiagents_update_check_failed">检查更新失败：%1$s</string>
+    <string name="aiagents_update_check_partial_failed">部分助手检查失败：%1$s</string>
     <string name="aiagents_history_error_timeout">连接超时</string>
     <string name="aiagents_history_error_http_403">GitHub 返回 403（请求受限）</string>
     <string name="aiagents_history_error_no_network">无网络</string>
@@ -459,6 +463,10 @@
     <string name="storage_preference_title">外部存储</string>
     <string name="storage_preference_summary_granted">已授权，手机文件在 ~/storage 里</string>
     <string name="storage_preference_summary_not_granted">未设置，点一下允许访问手机文件</string>
+    <string name="storage_preference_already_granted">已授权，手机文件在 ~/storage 里</string>
+    <string name="storage_preference_granted">已授权，手机文件在 ~/storage 里</string>
+    <string name="storage_preference_not_granted">未授予存储权限</string>
+    <string name="storage_preference_request_failed">无法打开系统存储权限页面</string>
     <string name="model_config_title">模型配置</string>
     <string name="modelconfig_settings_summary">一次填写，下发到多个助手</string>
     <string name="aiagent_settings_title">AI 助手</string>

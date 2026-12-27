@@ -124,6 +124,10 @@ public class AiAgentsActivity extends AppCompatActivity {
         List<AiAgentUtils.VersionEntry> history;
         String historyError;
         boolean historyOffline;
+        /** Generated date of the bundled snapshot when historyOffline,
+         *  "" when unknown. historyError keeps the reason the live
+         *  fetch failed, so the offline label can show both. */
+        String historyOfflineDate;
         boolean historyLoading;
 
         AgentRow(AiAgentUtils.AgentDef def) {
@@ -134,6 +138,7 @@ public class AiAgentsActivity extends AppCompatActivity {
             this.supported = true;
             this.selectedVersion = "";
             this.historyError = "";
+            this.historyOfflineDate = "";
         }
 
         @Override
@@ -168,7 +173,27 @@ public class AiAgentsActivity extends AppCompatActivity {
      * and refreshed by checkUpdatesInBackground and by expanding a row. */
     private final Map<String, List<AiAgentUtils.VersionEntry>> mVersionHistories =
         new HashMap<>();
-    private long mHistoryCheckedAt;
+    /** When each agent's history was last fetched (agent id -> epoch
+     *  ms). Per agent, mirroring the cache: one agent's refresh must
+     *  not make another agent's stale history look fresh. */
+    private final Map<String, Long> mHistoryCheckedAtByAgent = new HashMap<>();
+
+    /** True when the known history for this agent is within its 24h
+     *  freshness window. */
+    private boolean isHistoryFresh(String agentId) {
+        Long at = mHistoryCheckedAtByAgent.get(agentId);
+        return at != null && AiAgentUtils.isHistoryCacheValidAt(
+            at, System.currentTimeMillis());
+    }
+
+    /** Re-read the per-agent history timestamps from the cache file
+     *  after a save (the save path owns the exact times). */
+    private void reloadHistoryTimesFromCache() {
+        AiAgentUtils.UpdateCache cache = AiAgentUtils.loadUpdateCache();
+        mHistoryCheckedAtByAgent.clear();
+        mHistoryCheckedAtByAgent.putAll(cache.historyCheckedAtByAgent);
+    }
+
     /** The one expanded row (null when none), its agent id (survives the
      * row rebuild on re-detection), and the version each agent's expanded
      * row last had selected. */
@@ -298,9 +323,14 @@ public class AiAgentsActivity extends AppCompatActivity {
         if (AiAgentUtils.isUpdateCacheValid(cache.checkedAt)) {
             mLatestVersions.putAll(cache.latest);
         }
-        if (AiAgentUtils.isHistoryCacheValid(cache.historyCheckedAt)) {
-            mVersionHistories.putAll(cache.history);
-            mHistoryCheckedAt = cache.historyCheckedAt;
+        // Histories are fresh per agent: keep only the ones inside
+        // their own 24h window, with their own timestamps.
+        mHistoryCheckedAtByAgent.putAll(cache.historyCheckedAtByAgent);
+        for (Map.Entry<String, List<AiAgentUtils.VersionEntry>> entry
+                : cache.history.entrySet()) {
+            if (AiAgentUtils.isHistoryCacheValid(cache, entry.getKey())) {
+                mVersionHistories.put(entry.getKey(), entry.getValue());
+            }
         }
 
         detectAgentsInBackground();
@@ -480,24 +510,24 @@ public class AiAgentsActivity extends AppCompatActivity {
         }
     }
 
-    /** Check for updates. The button is enabled even when nothing is
-     * installed: with no installs it refreshes latest versions AND
-     * histories for ALL agents; with installs it refreshes latest versions
-     * for the installed ones and histories for the installed ones only
-     * (uninstalled histories stay on expand-fetch, to save traffic — the
-     * all-agents latest fetch on open already covers their "最新 x.y.z"
-     * line). Fetches run in parallel on a background thread; rows are
-     * matched by agent id on the UI thread, so a detection running in
-     * parallel cannot leave stale row references behind. Failures are
-     * silent — a failed agent keeps its cached value and shows no badge. */
+    /** Check for updates: refreshes latest versions AND histories for
+     * ALL agents, installed or not. (The old installed-only target set
+     * meant an uninstalled agent expanded on screen — e.g. Codex
+     * showing bundled offline data — was never refreshed by this
+     * button, so the tap looked like a no-op.) Histories are fetched
+     * once and latest is derived from the history top where the two
+     * share a source (see AiAgentUtils.latestDerivableFromHistory);
+     * only claude/agy, and agents whose history fetch failed, get a
+     * separate latest fetch. Results are synced back into the rows
+     * themselves, so an expanded row showing offline data is replaced
+     * by fresh data in the same screen. Failures are reported with
+     * their reason, never silent. Rows are matched by agent id on the
+     * UI thread, so a detection running in parallel cannot leave stale
+     * row references behind. */
     private void checkUpdatesInBackground() {
         if (mCheckingUpdates) return;
-        List<AiAgentUtils.AgentDef> installed = new ArrayList<>();
-        for (AgentRow row : mRows) {
-            if (row.installed) installed.add(row.def);
-        }
-        List<AiAgentUtils.AgentDef> targets = installed.isEmpty()
-            ? new ArrayList<>(AiAgentUtils.AGENTS) : installed;
+        final List<AiAgentUtils.AgentDef> targets =
+            new ArrayList<>(AiAgentUtils.AGENTS);
         mCheckingUpdates = true;
         mCheckUpdatesButton.setEnabled(false);
         updateStatus(getString(R.string.aiagents_checking_updates));
@@ -508,11 +538,6 @@ public class AiAgentsActivity extends AppCompatActivity {
                 for (AiAgentUtils.AgentDef def : targets) {
                     distroByAgent.put(def.id, mDistroId);
                 }
-                Map<String, String> fetched =
-                    AiAgentUtils.fetchLatestVersions(targets, distroByAgent);
-                // "检查更新" refreshes the histories too (same tap, same
-                // target set); a failed history fetch keeps the cached
-                // one and never blocks the latest-version result.
                 Map<String, AiAgentUtils.HistoryResult> historyResults =
                     AiAgentUtils.fetchVersionHistories(targets, distroByAgent);
                 Map<String, List<AiAgentUtils.VersionEntry>> histories = new HashMap<>();
@@ -522,34 +547,75 @@ public class AiAgentsActivity extends AppCompatActivity {
                         histories.put(e.getKey(), e.getValue().entries);
                     }
                 }
+                // Latest from the history top where valid; a separate
+                // latest fetch only for the rest.
+                Map<String, String> fetched =
+                    AiAgentUtils.deriveLatestFromHistories(historyResults);
+                List<AiAgentUtils.AgentDef> latestTargets = new ArrayList<>();
+                for (AiAgentUtils.AgentDef def : targets) {
+                    if (!fetched.containsKey(def.id)) latestTargets.add(def);
+                }
+                if (!latestTargets.isEmpty()) {
+                    fetched.putAll(AiAgentUtils.fetchLatestVersions(
+                        latestTargets, distroByAgent));
+                }
                 boolean anyFetched = !fetched.isEmpty();
                 boolean anyHistory = !histories.isEmpty();
-                final Map<String, String> merged;
-                final Map<String, List<AiAgentUtils.VersionEntry>> mergedHistory;
                 if (anyFetched || anyHistory) {
-                    merged = new HashMap<>();
-                    AiAgentUtils.UpdateCache cache = AiAgentUtils.loadUpdateCache();
-                    merged.putAll(cache.latest);
-                    merged.putAll(fetched);
-                    mergedHistory = new HashMap<>(cache.history);
-                    mergedHistory.putAll(histories);
-                    AiAgentUtils.saveUpdateCache(merged, mergedHistory);
-                } else {
-                    merged = null;
-                    mergedHistory = null;
+                    // Only the freshly fetched maps go to the save path:
+                    // it merges with the cache itself and advances the
+                    // per-agent history timestamps of exactly the agents
+                    // in the fresh history map.
+                    AiAgentUtils.saveUpdateCache(fetched, histories);
                 }
+                // Failure summary for the toast: first distinct reason
+                // among agents that got neither history nor latest.
+                String firstError = "";
+                int failedCount = 0;
+                for (AiAgentUtils.AgentDef def : targets) {
+                    if (histories.containsKey(def.id)
+                            || fetched.containsKey(def.id)) continue;
+                    failedCount++;
+                    AiAgentUtils.HistoryResult result = historyResults.get(def.id);
+                    if (firstError.isEmpty() && result != null
+                            && result.error != null && !result.error.isEmpty()) {
+                        firstError = result.error;
+                    }
+                }
+                final String finalFirstError = firstError;
+                final int finalFailedCount = failedCount;
                 runOnUiThread(() -> {
                     if (isFinishing()) return;
                     mCheckingUpdates = false;
-                    if (merged != null) {
-                        mLatestVersions.clear();
-                        mLatestVersions.putAll(merged);
+                    if (anyFetched) mLatestVersions.putAll(fetched);
+                    if (anyHistory) {
+                        mVersionHistories.putAll(histories);
+                        reloadHistoryTimesFromCache();
                     }
-                    if (mergedHistory != null) {
-                        mVersionHistories.clear();
-                        mVersionHistories.putAll(mergedHistory);
-                        AiAgentUtils.UpdateCache cache = AiAgentUtils.loadUpdateCache();
-                        mHistoryCheckedAt = cache.historyCheckedAt;
+                    // Sync the rows themselves: fresh history replaces
+                    // whatever the row shows (including bundled offline
+                    // data); a failed fetch keeps the shown entries but
+                    // records why, so the offline label can explain.
+                    for (AgentRow row : mRows) {
+                        List<AiAgentUtils.VersionEntry> fresh =
+                            histories.get(row.def.id);
+                        if (fresh != null && !fresh.isEmpty()) {
+                            row.history = fresh;
+                            row.historyOffline = false;
+                            row.historyOfflineDate = "";
+                            row.historyError = "";
+                            row.historyLoading = false;
+                        } else {
+                            AiAgentUtils.HistoryResult result =
+                                historyResults.get(row.def.id);
+                            if (result != null && result.error != null
+                                    && !result.error.isEmpty()
+                                    && (row.historyOffline
+                                        || row.history == null
+                                        || row.history.isEmpty())) {
+                                row.historyError = result.error;
+                            }
+                        }
                     }
                     applyLatestVersionsToRows();
                     mAdapter.notifyDataSetChanged();
@@ -565,7 +631,15 @@ public class AiAgentsActivity extends AppCompatActivity {
                     mCheckUpdatesButton.setEnabled(true);
                     updateStatus(getString(R.string.aiagents_status_summary,
                         installedCount, mRows.size()));
-                    if (anyFetched && installedCount > 0 && !anyUpdate) {
+                    if (finalFailedCount > 0) {
+                        String reason = historyErrorMessage(finalFirstError);
+                        Toast.makeText(AiAgentsActivity.this,
+                            getString(finalFailedCount >= targets.size()
+                                    ? R.string.aiagents_update_check_failed
+                                    : R.string.aiagents_update_check_partial_failed,
+                                reason),
+                            Toast.LENGTH_LONG).show();
+                    } else if (anyFetched && installedCount > 0 && !anyUpdate) {
                         Toast.makeText(AiAgentsActivity.this,
                             R.string.aiagents_no_updates, Toast.LENGTH_SHORT).show();
                     }
@@ -698,8 +772,12 @@ public class AiAgentsActivity extends AppCompatActivity {
             row.expanded = true;
             mExpandedRow = row;
             mExpandedAgentId = row.def.id;
-            if (row.history == null && !row.historyLoading) {
-                fetchHistoryForRow(row, false);
+            // Fetch when there is no history yet, and also when the
+            // shown history is the bundled offline fallback — expanding
+            // an offline row is the user asking for fresh data again.
+            if (!row.historyLoading
+                    && (row.history == null || row.historyOffline)) {
+                fetchHistoryForRow(row, row.historyOffline);
             }
         }
         mAdapter.notifyDataSetChanged();
@@ -720,36 +798,43 @@ public class AiAgentsActivity extends AppCompatActivity {
                 List<AiAgentUtils.VersionEntry> cached =
                     mVersionHistories.get(row.def.id);
                 if (cached != null && !cached.isEmpty()
-                    && AiAgentUtils.isHistoryCacheValid(mHistoryCheckedAt)) {
+                        && isHistoryFresh(row.def.id)) {
                     row.history = cached;
+                } else if (!row.historyLoading) {
+                    // Restored expanded but nothing fresh to show (the
+                    // old code left the row on an error line here):
+                    // fetch, falling back to bundled offline data on
+                    // failure like a normal expand.
+                    fetchHistoryForRow(row, false);
                 }
                 break;
             }
         }
     }
 
-    /** Fetch one row's history for its expanded area. A fresh (24h) cache
-     * entry is used as-is unless forceRefresh (the retry button) asks for a
-     * live re-fetch. On a live failure with no cache, the bundled offline
-     * history is shown instead, tagged as offline data — bundled entries
-     * are never written into the cache. On a failure with neither, the row
-     * keeps the failure reason (row.historyError) and shows it with a
-     * retry button. */
+    /** Fetch one row's history for its expanded area. A fresh (24h,
+     * per-agent) cache entry is used as-is unless forceRefresh (the
+     * refresh button, or re-expanding an offline row) asks for a live
+     * re-fetch. On a live failure the bundled offline history is shown
+     * instead, tagged as offline data with its generated date and the
+     * failure reason — bundled entries are never written into the
+     * cache. On a failure with no bundled entry either, the row keeps
+     * the failure reason (row.historyError) and shows it with a retry
+     * button. */
     private void fetchHistoryForRow(final AgentRow row, boolean forceRefresh) {
         if (!forceRefresh) {
             List<AiAgentUtils.VersionEntry> cached = mVersionHistories.get(row.def.id);
-            if (cached != null && !cached.isEmpty()
-                && AiAgentUtils.isHistoryCacheValid(mHistoryCheckedAt)) {
+            if (cached != null && !cached.isEmpty() && isHistoryFresh(row.def.id)) {
                 row.history = cached;
                 row.historyError = "";
                 row.historyOffline = false;
+                row.historyOfflineDate = "";
                 row.historyLoading = false;
                 mAdapter.notifyDataSetChanged();
                 return;
             }
         }
         row.historyLoading = true;
-        row.historyError = "";
         mAdapter.notifyDataSetChanged();
         new Thread() {
             @Override
@@ -758,6 +843,9 @@ public class AiAgentsActivity extends AppCompatActivity {
                     AiAgentUtils.fetchVersionHistory(row.def, mDistroId);
                 List<AiAgentUtils.VersionEntry> entries = result.entries;
                 boolean offline = false;
+                String offlineDate = "";
+                // Keep the failure reason even when the bundled
+                // fallback is shown: the offline label displays it.
                 String error = result.error;
                 if (entries == null || entries.isEmpty()) {
                     Map<String, List<AiAgentUtils.VersionEntry>> bundled =
@@ -766,32 +854,34 @@ public class AiAgentsActivity extends AppCompatActivity {
                     if (fallback != null && !fallback.isEmpty()) {
                         entries = fallback;
                         offline = true;
-                        error = "";
+                        offlineDate = AiAgentUtils.loadBundledHistoryGeneratedDate(
+                            AiAgentsActivity.this);
                     }
                 }
                 final List<AiAgentUtils.VersionEntry> finalEntries = entries;
                 final boolean finalOffline = offline;
+                final String finalOfflineDate = offlineDate;
                 final String finalError = error;
                 runOnUiThread(() -> {
                     if (isFinishing()) return;
                     row.historyLoading = false;
                     if (finalEntries != null && !finalEntries.isEmpty()) {
                         row.history = finalEntries;
-                        row.historyError = "";
                         row.historyOffline = finalOffline;
+                        row.historyOfflineDate = finalOfflineDate;
+                        row.historyError = finalOffline ? finalError : "";
                         if (!finalOffline) {
                             Map<String, List<AiAgentUtils.VersionEntry>> one = new HashMap<>();
                             one.put(row.def.id, finalEntries);
                             AiAgentUtils.saveVersionHistory(one);
                             mVersionHistories.put(row.def.id, finalEntries);
-                            AiAgentUtils.UpdateCache cache =
-                                AiAgentUtils.loadUpdateCache();
-                            mHistoryCheckedAt = cache.historyCheckedAt;
+                            reloadHistoryTimesFromCache();
                         }
                     } else {
                         row.history = null;
                         row.historyError = finalError;
                         row.historyOffline = false;
+                        row.historyOfflineDate = "";
                         Log.w(LOG_TAG, "History fetch failed for " + row.def.id
                             + ": " + finalError);
                     }
@@ -843,8 +933,24 @@ public class AiAgentsActivity extends AppCompatActivity {
             return;
         }
         if (row.historyOffline) {
-            addExpandedLine(container,
-                getString(R.string.aiagents_offline_data), 12, secondaryColor);
+            // Offline label with the snapshot's generated date and,
+            // when known, why the live fetch failed — plus a refresh
+            // button. (The old code showed a bare label with no way
+            // to retry from here.)
+            String offlineLabel = row.historyOfflineDate != null
+                    && !row.historyOfflineDate.isEmpty()
+                ? getString(R.string.aiagents_offline_data_with_date,
+                    row.historyOfflineDate)
+                : getString(R.string.aiagents_offline_data);
+            if (row.historyError != null && !row.historyError.isEmpty()) {
+                offlineLabel += " · " + historyErrorMessage(row.historyError);
+            }
+            addExpandedLine(container, offlineLabel, 12, secondaryColor);
+            Button refresh = new Button(this);
+            refresh.setText(R.string.aiagents_refresh);
+            refresh.setTextSize(13);
+            refresh.setOnClickListener(v -> fetchHistoryForRow(row, true));
+            container.addView(refresh);
         }
         boolean canInstall = row.supported
             && AiAgentUtils.supportsVersionInstall(row.def);
